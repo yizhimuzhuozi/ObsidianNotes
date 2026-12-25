@@ -1,0 +1,2953 @@
+import AppKit
+import Carbon
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - 本地状态容器
+
+@MainActor
+final class LocalState<Value>: ObservableObject {
+    @Published var value: Value
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
+private enum ActiveOverlay: Equatable {
+    case none
+    case calendar
+    case commands
+    case notes
+    case heading
+    case textStyle
+    case list
+}
+
+@MainActor
+private final class NoteViewUIState: ObservableObject {
+    @Published var showFormatBar = true
+    @Published var showCharCount = false
+    @Published var isStatsHovered = false
+    @Published var isTitleHovered = false
+    @Published var activeOverlay: ActiveOverlay = .none
+    @Published var showLinkPrompt = false
+    @Published var linkInputText = ""
+    @Published var isDropTargeted = false
+    @Published var isWindowHovered = false
+
+    func toggle(_ overlay: ActiveOverlay) {
+        withAnimation(.spring(response: 0.20, dampingFraction: 0.88)) {
+            activeOverlay = (activeOverlay == overlay) ? .none : overlay
+        }
+    }
+
+    func dismissOverlay() {
+        if activeOverlay != .none {
+            withAnimation(.easeOut(duration: 0.12)) {
+                activeOverlay = .none
+            }
+        }
+    }
+}
+
+// MARK: - 原生毛玻璃与自动聚焦搜索输入框（支持 ↑↓ 方向键 / ↩ 回车 / Esc）
+
+private struct VisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .popover
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var cornerRadius: CGFloat = 26
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.isEmphasized = false
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+        view.maskImage = Self.makeRoundedMaskImage(cornerRadius: cornerRadius)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+        nsView.state = .active
+        nsView.layer?.cornerRadius = cornerRadius
+        nsView.layer?.cornerCurve = .continuous
+    }
+
+    /// 生成 9-slice 拉伸大圆角遮罩，确保 macOS 实时毛玻璃严格沿 26pt 超椭圆大圆角裁切无方角溢出
+    private static func makeRoundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+        let edge = cornerRadius * 2 + 2
+        let size = NSSize(width: edge, height: edge)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: cornerRadius, left: cornerRadius, bottom: cornerRadius, right: cornerRadius)
+        image.resizingMode = .stretch
+        return image
+    }
+}
+
+/// 原生窗口拖拽区域：在无边框大圆角窗口上让顶部栏 100% 丝滑拖动移动窗口
+struct WindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+
+    func makeNSView(context: Context) -> DragView {
+        DragView()
+    }
+
+    func updateNSView(_ nsView: DragView, context: Context) {}
+}
+
+private struct AutoFocusSearchField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    var onMoveUp: () -> Void
+    var onMoveDown: () -> Void
+    var onSubmit: () -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.placeholderString = placeholder
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
+        field.textColor = .labelColor
+        field.delegate = context.coordinator
+        field.stringValue = text
+
+        // 挂载后立刻聚焦，打开面板就能直接打字
+        DispatchQueue.main.async {
+            field.window?.makeFirstResponder(field)
+        }
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: AutoFocusSearchField
+
+        init(parent: AutoFocusSearchField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.moveUp(_:)) {
+                parent.onMoveUp()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.moveDown(_:)) {
+                parent.onMoveDown()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                parent.onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onCancel()
+                return true
+            }
+            return false
+        }
+    }
+}
+
+// MARK: - 颜色与通透无白底玻璃胶囊（彻底告别牛奶白药丸感）
+
+extension Color {
+    static var raycastGlassTint: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.12, alpha: 0.34)
+            } else {
+                return NSColor(calibratedRed: 0.94, green: 0.945, blue: 0.955, alpha: 0.30)
+            }
+        })
+    }
+
+    static var raycastTopCapsuleFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.08)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.34)
+            }
+        })
+    }
+
+    static var raycastBottomCapsuleFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.05)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.16)
+            }
+        })
+    }
+
+    static var raycastPanelFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.16, green: 0.16, blue: 0.18, alpha: 0.52)
+            } else {
+                // 轻薄通透磨砂白，让背后窗口内的文字与色彩像图 3 一样自然虚化透出
+                return NSColor(calibratedRed: 0.975, green: 0.978, blue: 0.985, alpha: 0.56)
+            }
+        })
+    }
+
+    static var raycastPanelHighlightRow: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.11)
+            } else {
+                return NSColor(calibratedWhite: 0.0, alpha: 0.075)
+            }
+        })
+    }
+
+    static var raycastCapsuleBorder: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.16)
+            } else {
+                return NSColor(calibratedWhite: 0.0, alpha: 0.13)
+            }
+        })
+    }
+
+    static var raycastCapsuleInnerGlow: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.08)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.45)
+            }
+        })
+    }
+
+    static var raycastTitle: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 0.78, alpha: 0.82)
+            } else {
+                return NSColor(calibratedRed: 0.32, green: 0.32, blue: 0.35, alpha: 0.78)
+            }
+        })
+    }
+
+    static var raycastIcon: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 0.92, alpha: 0.94)
+            } else {
+                return NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.09, alpha: 0.95)
+            }
+        })
+    }
+
+    static var raycastToolbarIcon: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 0.80, alpha: 0.72)
+            } else {
+                return NSColor(calibratedRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.54)
+            }
+        })
+    }
+
+    static var raycastToolbarIconActive: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 0.98, alpha: 0.96)
+            } else {
+                return NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.92)
+            }
+        })
+    }
+
+    static var raycastKeycapFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.09)
+            } else {
+                return NSColor(calibratedWhite: 0.0, alpha: 0.04)
+            }
+        })
+    }
+
+    static var raycastKeycapBorder: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.16)
+            } else {
+                return NSColor(calibratedWhite: 0.0, alpha: 0.14)
+            }
+        })
+    }
+}
+
+/// 顶部通透磨砂玻璃胶囊
+private struct TopGlassCapsule: View {
+    var body: some View {
+        Capsule()
+            .fill(.ultraThinMaterial)
+            .overlay(Capsule().fill(Color.raycastTopCapsuleFill))
+            .overlay(Capsule().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.75))
+            .shadow(color: Color.black.opacity(0.05), radius: 5, x: 0, y: 1.5)
+    }
+}
+
+/// 底部超清透玻璃描边胶囊
+private struct BottomTransparentGlassCapsule: View {
+    var body: some View {
+        Capsule()
+            .fill(Color.raycastBottomCapsuleFill)
+            .overlay(Capsule().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.85))
+    }
+}
+
+private struct BottomTransparentGlassCircle: View {
+    var body: some View {
+        Circle()
+            .fill(Color.raycastBottomCapsuleFill)
+            .overlay(Circle().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.85))
+    }
+}
+
+/// 图 3 同款大圆角高透虚化毛玻璃悬浮卡片（支持真正的窗口内实时背景虚化 + 玻璃高光内边 + 立体双层投影）
+private struct FloatingGlassCard<Content: View>: View {
+    var cornerRadius: CGFloat = 22
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .background(
+                ZStack {
+                    VisualEffectBackground(material: .popover, blendingMode: .withinWindow, cornerRadius: cornerRadius)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color.raycastPanelFill)
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.75),
+                                Color.white.opacity(0.32),
+                                Color.white.opacity(0.18)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.0
+                    )
+                    .padding(0.5)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.black.opacity(0.10), lineWidth: 0.65)
+            )
+            .shadow(color: Color.black.opacity(0.18), radius: 26, x: 0, y: 12)
+            .shadow(color: Color.black.opacity(0.06), radius: 5, x: 0, y: 2)
+    }
+}
+
+/// 独立圆角按键键帽（如 [⌥] [⌘] [1]）
+struct ShortcutKeycaps: View {
+    let keys: [String]
+
+    var body: some View {
+        HStack(spacing: 3.5) {
+            ForEach(Array(keys.enumerated()), id: \.offset) { _, key in
+                Text(key)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.primary.opacity(0.62))
+                    .frame(minWidth: 22, minHeight: 22)
+                    .padding(.horizontal, key.count > 1 ? 4 : 0)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .fill(Color.raycastKeycapFill)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            .strokeBorder(Color.raycastKeycapBorder, lineWidth: 0.75)
+                    )
+            }
+        }
+        .fixedSize()
+    }
+}
+
+// MARK: - 精细矢量工具栏图标（8 个图标统一线宽、绝不裁切）
+
+private struct HeadingGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            var p = Path()
+            p.move(to: CGPoint(x: w * 0.20, y: h * 0.14))
+            p.addLine(to: CGPoint(x: w * 0.20, y: h * 0.86))
+            p.move(to: CGPoint(x: w * 0.80, y: h * 0.14))
+            p.addLine(to: CGPoint(x: w * 0.80, y: h * 0.86))
+            p.move(to: CGPoint(x: w * 0.20, y: h * 0.50))
+            p.addLine(to: CGPoint(x: w * 0.80, y: h * 0.50))
+            ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 14.5, height: 15)
+    }
+}
+
+private struct SerifIGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            var p = Path()
+            p.move(to: CGPoint(x: w * 0.26, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.74, y: h * 0.16))
+            p.move(to: CGPoint(x: w * 0.50, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.84))
+            p.move(to: CGPoint(x: w * 0.26, y: h * 0.84))
+            p.addLine(to: CGPoint(x: w * 0.74, y: h * 0.84))
+            ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 13.5, height: 15)
+    }
+}
+
+/// 优雅衬线 T 图标（1:1 复刻图 5 右下角收起态格式按钮）
+private struct SerifTGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            var p = Path()
+            // 顶部横杠 + 两侧微垂衬线
+            p.move(to: CGPoint(x: w * 0.16, y: h * 0.28))
+            p.addLine(to: CGPoint(x: w * 0.16, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.84, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.84, y: h * 0.28))
+            // 中间竖干
+            p.move(to: CGPoint(x: w * 0.50, y: h * 0.16))
+            p.addLine(to: CGPoint(x: w * 0.50, y: h * 0.84))
+            // 底部衬线横脚
+            p.move(to: CGPoint(x: w * 0.32, y: h * 0.84))
+            p.addLine(to: CGPoint(x: w * 0.68, y: h * 0.84))
+            ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 15, height: 15.5)
+    }
+}
+
+private struct InlineCodeGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            var p = Path()
+            p.move(to: CGPoint(x: w * 0.37, y: h * 0.24))
+            p.addLine(to: CGPoint(x: w * 0.13, y: h * 0.50))
+            p.addLine(to: CGPoint(x: w * 0.37, y: h * 0.76))
+            p.move(to: CGPoint(x: w * 0.63, y: h * 0.24))
+            p.addLine(to: CGPoint(x: w * 0.87, y: h * 0.50))
+            p.addLine(to: CGPoint(x: w * 0.63, y: h * 0.76))
+            ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 16, height: 15)
+    }
+}
+
+private struct CodeBlockGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let rect = CGRect(x: 2.0, y: 2.8, width: w - 4.0, height: h - 4.6)
+
+            var box = Path()
+            box.move(to: CGPoint(x: rect.minX + 8.0, y: rect.minY))
+            box.addLine(to: CGPoint(x: rect.maxX - 3, y: rect.minY))
+            box.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + 3), control: CGPoint(x: rect.maxX, y: rect.minY))
+            box.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - 3))
+            box.addQuadCurve(to: CGPoint(x: rect.maxX - 3, y: rect.maxY), control: CGPoint(x: rect.maxX, y: rect.maxY))
+            box.addLine(to: CGPoint(x: rect.minX + 3, y: rect.maxY))
+            box.addQuadCurve(to: CGPoint(x: rect.minX, y: rect.maxY - 3), control: CGPoint(x: rect.minX, y: rect.maxY))
+            box.addLine(to: CGPoint(x: rect.minX, y: rect.minY + 6.5))
+            ctx.stroke(box, with: .foreground, style: StrokeStyle(lineWidth: 1.55, lineCap: .round, lineJoin: .round))
+
+            var carets = Path()
+            carets.move(to: CGPoint(x: 3.0, y: 1.3))
+            carets.addLine(to: CGPoint(x: 1.0, y: 3.4))
+            carets.addLine(to: CGPoint(x: 3.0, y: 5.5))
+            carets.move(to: CGPoint(x: 5.8, y: 1.3))
+            carets.addLine(to: CGPoint(x: 7.8, y: 3.4))
+            carets.addLine(to: CGPoint(x: 5.8, y: 5.5))
+            ctx.stroke(carets, with: .foreground, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 17, height: 16)
+    }
+}
+
+private struct QuoteGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            var q = Path()
+            q.move(to: CGPoint(x: 2.6, y: 2.0))
+            q.addLine(to: CGPoint(x: 1.5, y: 5.6))
+            q.move(to: CGPoint(x: 5.8, y: 2.0))
+            q.addLine(to: CGPoint(x: 4.7, y: 5.6))
+            ctx.stroke(q, with: .foreground, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
+
+            var lines = Path()
+            lines.move(to: CGPoint(x: 8.8, y: 3.8))
+            lines.addLine(to: CGPoint(x: w - 1.2, y: 3.8))
+            lines.move(to: CGPoint(x: 1.6, y: h * 0.56))
+            lines.addLine(to: CGPoint(x: w - 1.2, y: h * 0.56))
+            lines.move(to: CGPoint(x: 1.6, y: h * 0.84))
+            lines.addLine(to: CGPoint(x: w - 1.2, y: h * 0.84))
+            ctx.stroke(lines, with: .foreground, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+        }
+        .frame(width: 16.5, height: 15.5)
+    }
+}
+
+private struct ChecklistGlyph: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let circle = Path(ellipseIn: CGRect(x: 1.2, y: 2.0, width: 4.2, height: 4.2))
+            ctx.stroke(circle, with: .foreground, style: StrokeStyle(lineWidth: 1.35))
+
+            var check = Path()
+            check.move(to: CGPoint(x: 1.2, y: h * 0.72))
+            check.addLine(to: CGPoint(x: 2.9, y: h * 0.86))
+            check.addLine(to: CGPoint(x: 5.8, y: h * 0.58))
+            ctx.stroke(check, with: .foreground, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+
+            var lines = Path()
+            lines.move(to: CGPoint(x: 8.2, y: 3.5))
+            lines.addLine(to: CGPoint(x: w - 1.2, y: 3.5))
+            lines.move(to: CGPoint(x: 8.2, y: h * 0.52))
+            lines.addLine(to: CGPoint(x: w - 1.2, y: h * 0.52))
+            lines.move(to: CGPoint(x: 8.2, y: h * 0.78))
+            lines.addLine(to: CGPoint(x: w - 1.2, y: h * 0.78))
+            ctx.stroke(lines, with: .foreground, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+        }
+        .frame(width: 17, height: 15)
+    }
+}
+
+// MARK: - 主界面 NoteView
+
+struct NoteView: View {
+    @ObservedObject var session: NoteWindowSession
+    @ObservedObject var store = PinnedNotesStore.shared
+    @ObservedObject var editorController: WebEditorController
+    @ObservedObject var syncManager: FileSyncManager
+    @StateObject private var ui = NoteViewUIState()
+    @StateObject private var onboardingState = OnboardingState()
+
+    init(session: NoteWindowSession) {
+        self.session = session
+        self.editorController = session.editorController
+        self.syncManager = session.syncManager
+    }
+
+    private var chromeVisible: Bool {
+        session.isWindowFocused || ui.isWindowHovered || ui.activeOverlay != .none
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            VisualEffectBackground(material: .popover, blendingMode: .behindWindow, cornerRadius: 26)
+                .ignoresSafeArea()
+            Color.raycastGlassTint
+                .ignoresSafeArea()
+
+            if !store.hasCompletedOnboarding {
+                OnboardingView(
+                    store: store,
+                    state: onboardingState,
+                    onCloseWindow: { session.onWindowClose?() },
+                    onMinimizeWindow: { session.onWindowMinimize?() },
+                    onZoomWindow: { session.onWindowZoom?() }
+                ) {
+                    if session.currentNote == nil, let first = store.notes.first {
+                        session.selectNote(first)
+                    }
+                    session.editorController.focus()
+                }
+                .transition(.opacity)
+                .zIndex(80)
+            } else {
+                VStack(spacing: 0) {
+                    topBar
+                    mainContent
+                }
+
+                if session.currentNote != nil {
+                    bottomFloatingToolbar
+                        .padding(.bottom, 14)
+                        .padding(.horizontal, 14)
+                }
+
+                if ui.activeOverlay != .none {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .onTapGesture { ui.dismissOverlay() }
+
+                    overlayPanelLayer
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.95, anchor: overlayAnchor)).combined(with: .offset(y: -4)),
+                                removal: .opacity.combined(with: .scale(scale: 0.97, anchor: overlayAnchor))
+                            )
+                        )
+                        .zIndex(50)
+                }
+
+                if ui.isDropTargeted {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.65), style: StrokeStyle(lineWidth: 2, dash: [6]))
+                        .background(Color.accentColor.opacity(0.06).clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous)))
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.22), value: store.hasCompletedOnboarding)
+        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(Color.raycastCapsuleInnerGlow.opacity(0.85), lineWidth: 0.75)
+                .padding(0.5)
+                .allowsHitTesting(false)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(Color.raycastCapsuleBorder.opacity(0.8), lineWidth: 0.65)
+                .allowsHitTesting(false)
+        )
+        .onAppear {
+            bindSessionCallbacks()
+        }
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.16)) {
+                ui.isWindowHovered = hovering
+            }
+        }
+        .onExitCommand {
+            ui.dismissOverlay()
+        }
+        .onDrop(of: [.fileURL], isTargeted: $ui.isDropTargeted) { providers in
+            handleFileDrop(providers: providers)
+        }
+        .onChange(of: store.notes) { _, newNotes in
+            if let current = session.currentNote, !newNotes.contains(where: { $0.id == current.id }) {
+                session.selectNote(newNotes.first)
+            } else if session.currentNote == nil, let first = newNotes.first {
+                session.selectNote(first)
+            }
+        }
+        .onChange(of: store.fontScale) { _, newScale in
+            editorController.setFontScale(newScale.factor)
+        }
+        .onChange(of: store.language) { _, _ in
+            editorController.setLocale(L10n.languageCode)
+        }
+        .sheet(isPresented: $ui.showLinkPrompt) {
+            LinkInsertSheet(initialURL: ui.linkInputText) { url in
+                editorController.execCommand("link", value: url)
+                ui.showLinkPrompt = false
+            } onCancel: {
+                ui.showLinkPrompt = false
+            }
+        }
+    }
+
+    /// 绑定全部窗口级真实快捷键与调试回调
+    private func bindSessionCallbacks() {
+        let uiRef = ui
+        let sessionRef = session
+        let storeRef = store
+
+        session.editorController.onToggleCommandPalette = {
+            uiRef.toggle(.commands)
+        }
+
+        session.onWindowShortcut = { shortcut in
+            switch shortcut {
+            case .toggleCommandPalette:
+                uiRef.toggle(.commands)
+                return true
+            case .toggleNotesList:
+                uiRef.toggle(.notes)
+                return true
+            case .togglePinWindow:
+                sessionRef.isAlwaysOnTop.toggle()
+                uiRef.dismissOverlay()
+                return true
+            case .pinFile:
+                uiRef.dismissOverlay()
+                storeRef.pickMarkdownFiles { added in
+                    if let first = added.first {
+                        sessionRef.selectNote(first)
+                    }
+                }
+                return true
+            case .newNote:
+                uiRef.dismissOverlay()
+                storeRef.createNewMarkdownFile { created in
+                    if let created {
+                        sessionRef.selectNote(created)
+                    }
+                }
+                return true
+            case .openInNewWindow:
+                if let current = sessionRef.currentNote {
+                    sessionRef.onOpenInNewWindow?(current)
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .openInObsidian:
+                if sessionRef.currentNote != nil {
+                    sessionRef.openInObsidian()
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .revealInFinder:
+                if sessionRef.currentNote != nil {
+                    sessionRef.revealInFinder()
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .copyMarkdown:
+                if sessionRef.currentNote != nil {
+                    sessionRef.editorController.copyMarkdownToPasteboard()
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .copyPath:
+                if sessionRef.currentNote != nil {
+                    sessionRef.copyPathToPasteboard()
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .escape:
+                if uiRef.activeOverlay != .none {
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            }
+        }
+
+        let onboardingRef = onboardingState
+        session.onDebugOverlay = { name in
+            switch name {
+            case "onboarding_1":
+                onboardingRef.step = 0
+            case "onboarding_2":
+                onboardingRef.step = 1
+            case "onboarding_3":
+                onboardingRef.step = 2
+            case "calendar": uiRef.activeOverlay = .calendar
+            case "heading": uiRef.activeOverlay = .heading
+            case "commands": uiRef.activeOverlay = .commands
+            case "notes": uiRef.activeOverlay = .notes
+            default: uiRef.activeOverlay = .none
+            }
+        }
+    }
+
+    private var overlayAnchor: UnitPoint {
+        switch ui.activeOverlay {
+        case .calendar: return .top
+        case .commands, .notes: return .topTrailing
+        case .heading, .textStyle: return .bottomLeading
+        case .list: return .bottomTrailing
+        case .none: return .center
+        }
+    }
+
+    // MARK: 无尖角悬浮面板层
+
+    @ViewBuilder
+    private var overlayPanelLayer: some View {
+        switch ui.activeOverlay {
+        case .calendar:
+            VStack {
+                CalendarTaskPanel(session: session, store: store) {
+                    ui.dismissOverlay()
+                }
+                .padding(.top, 56)
+                .padding(.horizontal, 20)
+                Spacer()
+            }
+
+        case .commands:
+            VStack {
+                CommandPalettePanel(session: session, store: store) {
+                    ui.dismissOverlay()
+                } onOpenNotesList: {
+                    ui.toggle(.notes)
+                }
+                .padding(.top, 108)
+                .padding(.horizontal, 28)
+                Spacer()
+            }
+
+        case .notes:
+            VStack {
+                PinnedNotesPanel(session: session, store: store) {
+                    ui.dismissOverlay()
+                }
+                .padding(.top, 108)
+                .padding(.horizontal, 28)
+                Spacer()
+            }
+
+        case .heading:
+            VStack {
+                Spacer()
+                HStack {
+                    FloatingGlassCard(cornerRadius: 18) {
+                        VStack(spacing: 2) {
+                            RaycastFormatMenuRow(
+                                iconText: "H",
+                                title: L10n.t("一级标题", "Heading 1"),
+                                keys: ["⌥", "⌘", "1"],
+                                isSelected: editorController.selectionState.h1 || !editorController.selectionState.hasHeading
+                            ) {
+                                editorController.execCommand("heading", value: 1)
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                iconText: "H",
+                                title: L10n.t("二级标题", "Heading 2"),
+                                keys: ["⌥", "⌘", "2"],
+                                isSelected: editorController.selectionState.h2
+                            ) {
+                                editorController.execCommand("heading", value: 2)
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                iconText: "H",
+                                title: L10n.t("三级标题", "Heading 3"),
+                                keys: ["⌥", "⌘", "3"],
+                                isSelected: editorController.selectionState.h3
+                            ) {
+                                editorController.execCommand("heading", value: 3)
+                                ui.dismissOverlay()
+                            }
+                        }
+                        .padding(7)
+                        .frame(width: 236)
+                    }
+                    .padding(.leading, 22)
+                    .padding(.bottom, 60)
+                    Spacer()
+                }
+            }
+
+        case .textStyle:
+            VStack {
+                Spacer()
+                HStack {
+                    FloatingGlassCard(cornerRadius: 18) {
+                        VStack(spacing: 2) {
+                            RaycastFormatMenuRow(
+                                iconText: "B",
+                                title: L10n.t("粗体", "Bold"),
+                                keys: ["⌘", "B"],
+                                isSelected: editorController.selectionState.bold
+                            ) {
+                                editorController.execCommand("bold")
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                iconText: "I",
+                                title: L10n.t("斜体", "Italic"),
+                                keys: ["⌘", "I"],
+                                isSelected: editorController.selectionState.italic,
+                                italicIcon: true
+                            ) {
+                                editorController.execCommand("italic")
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                iconText: "U",
+                                title: L10n.t("下划线", "Underline"),
+                                keys: ["⌘", "U"],
+                                isSelected: editorController.selectionState.underline
+                            ) {
+                                editorController.execCommand("underline")
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                iconText: "S",
+                                title: L10n.t("删除线", "Strikethrough"),
+                                keys: ["⇧", "⌘", "X"],
+                                isSelected: editorController.selectionState.strike
+                            ) {
+                                editorController.execCommand("strike")
+                                ui.dismissOverlay()
+                            }
+                        }
+                        .padding(7)
+                        .frame(width: 236)
+                    }
+                    .padding(.leading, 60)
+                    .padding(.bottom, 60)
+                    Spacer()
+                }
+            }
+
+        case .list:
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    FloatingGlassCard(cornerRadius: 18) {
+                        VStack(spacing: 2) {
+                            RaycastFormatMenuRow(
+                                sfSymbol: "checkmark.circle",
+                                title: L10n.t("待办清单", "Task List"),
+                                keys: ["⇧", "⌘", "L"],
+                                isSelected: editorController.selectionState.taskList
+                            ) {
+                                editorController.execCommand("taskList")
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                sfSymbol: "list.bullet",
+                                title: L10n.t("无序列表", "Bullet List"),
+                                keys: ["⇧", "⌘", "8"],
+                                isSelected: editorController.selectionState.bulletList
+                            ) {
+                                editorController.execCommand("bulletList")
+                                ui.dismissOverlay()
+                            }
+                            RaycastFormatMenuRow(
+                                sfSymbol: "list.number",
+                                title: L10n.t("有序列表", "Numbered List"),
+                                keys: ["⇧", "⌘", "7"],
+                                isSelected: editorController.selectionState.orderedList
+                            ) {
+                                editorController.execCommand("orderedList")
+                                ui.dismissOverlay()
+                            }
+                        }
+                        .padding(7)
+                        .frame(width: 236)
+                    }
+                    .padding(.trailing, 48)
+                    .padding(.bottom, 60)
+                }
+            }
+
+        case .none:
+            EmptyView()
+        }
+    }
+
+    // MARK: 顶部栏（左：原生风格红黄绿交通灯；中：纯净标题；右：通透三键胶囊；底层支持整条丝滑拖拽）
+
+    private var topBar: some View {
+        ZStack {
+            // 原生拖拽热区（留出顶边 4pt 保留窗口上边缘缩放手势）
+            WindowDragArea()
+                .padding(.top, 4)
+
+            // 左侧红黄绿交通灯（精确与右上角胶囊垂直居中，失焦时柔和淡出，悬停显示原生符号）
+            HStack {
+                WindowTrafficLights(
+                    isWindowFocused: session.isWindowFocused,
+                    onClose: { session.onWindowClose?() },
+                    onMinimize: { session.onWindowMinimize?() },
+                    onZoom: { session.onWindowZoom?() }
+                )
+                .padding(.leading, 18)
+                .opacity(chromeVisible ? 1.0 : 0.0)
+                .animation(.easeInOut(duration: 0.16), value: chromeVisible)
+                Spacer()
+            }
+
+            // 居中文件名按钮（图 2 红框位置：点击弹出任务统计日历，左右空白仍可丝滑拖动窗口）
+            Button {
+                ui.toggle(.calendar)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(session.currentNote?.displayTitle ?? "Obsidian Notes")
+                        .font(.custom("PingFang SC", size: 13).weight(.medium))
+                        .foregroundStyle(Color.raycastTitle)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(
+                            ui.activeOverlay == .calendar
+                                ? Color.primary.opacity(0.08)
+                                : (ui.isTitleHovered ? Color.primary.opacity(0.055) : Color.clear)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    ui.isTitleHovered = hovering
+                }
+            }
+            .opacity(chromeVisible ? 0.96 : 0.62)
+            .padding(.horizontal, 128)
+            .help(L10n.t("点击查看每日任务日历统计", "Click to view daily task calendar"))
+
+            // 右上角通透胶囊（⌘ / 笔记列表 / +）
+            HStack {
+                Spacer()
+                HStack(spacing: 2) {
+                    TopCapsuleButton(systemName: "command", helpText: L10n.t("快捷命令与操作 (⌘K)", "Commands & Settings (⌘K)")) {
+                        ui.toggle(.commands)
+                    }
+
+                    TopCapsuleButton(systemName: "square.on.square", helpText: L10n.t("已固定的笔记 (⌘P)", "Pinned Notes (⌘P)")) {
+                        ui.toggle(.notes)
+                    }
+
+                    TopCapsuleButton(systemName: "plus", helpText: L10n.t("在 \(store.newNoteDirectoryName) 新建今日日期笔记 (⌘N)", "New Today's Note in \(store.newNoteDirectoryName) (⌘N)")) {
+                        ui.dismissOverlay()
+                        if let created = store.createTodayDatedNote() {
+                            session.selectNote(created)
+                            session.editorController.focus()
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 36)
+                .background(TopGlassCapsule())
+                .padding(.trailing, 14)
+                .opacity(chromeVisible ? 1.0 : 0.0)
+                .animation(.easeInOut(duration: 0.16), value: chromeVisible)
+            }
+        }
+        .frame(height: 54)
+    }
+
+    // MARK: 主编辑区 / 空状态
+
+    @ViewBuilder
+    private var mainContent: some View {
+        if let note = session.currentNote {
+            if syncManager.fileMissing {
+                missingFileView(note: note)
+            } else {
+                WebEditorView(
+                    controller: editorController,
+                    onDropMarkdownURLs: { urls in
+                        let added = store.addFiles(urls: urls)
+                        if let first = added.first {
+                            session.selectNote(first)
+                        }
+                    },
+                    onDropImageURLs: { urls in
+                        for url in urls {
+                            if let relPath = session.importImageToAttachments(from: url) {
+                                editorController.execCommand("image", value: relPath)
+                            }
+                        }
+                    }
+                )
+            }
+        } else {
+            emptyStateView
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.t("固定你的 Obsidian 任务", "Pin Your Obsidian Notes"))
+                .font(.custom("PingFang SC", size: 24).weight(.bold))
+                .foregroundStyle(.primary)
+
+            Text(L10n.t(
+                "选择一个或多个 Obsidian 里的 Markdown (.md) 文件，或直接把文件拖到这里。所有编辑与复选框勾选都会实时双向同步。",
+                "Pick one or more Markdown (.md) files from your vault, or drag them right here. Every edit and task check syncs live."
+            ))
+            .font(.custom("PingFang SC", size: 14))
+            .foregroundStyle(.secondary)
+            .lineSpacing(4)
+
+            HStack(spacing: 10) {
+                Button {
+                    store.pickMarkdownFiles { added in
+                        if let first = added.first {
+                            session.selectNote(first)
+                        }
+                    }
+                } label: {
+                    Label(L10n.t("选择 Obsidian 笔记 (.md)", "Pick Obsidian Notes (.md)"), systemImage: "doc.badge.plus")
+                        .font(.custom("PingFang SC", size: 13).weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+
+                Button {
+                    store.createNewMarkdownFile { created in
+                        if let created {
+                            session.selectNote(created)
+                        }
+                    }
+                } label: {
+                    Text(L10n.t("新建今日笔记", "New Daily Note"))
+                        .font(.custom("PingFang SC", size: 13).weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(.top, 4)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 22)
+        .padding(.top, 20)
+    }
+
+    private func missingFileView(note: PinnedNote) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "doc.questionmark")
+                .font(.system(size: 32))
+                .foregroundStyle(.secondary)
+            Text(L10n.t("找不到原始文件", "Original File Not Found"))
+                .font(.system(size: 15, weight: .semibold))
+            Text(note.fileURL.path)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+            HStack(spacing: 10) {
+                Button(L10n.t("重新加载", "Reload")) {
+                    session.selectNote(note)
+                }
+                .buttonStyle(.bordered)
+
+                Button(L10n.t("从列表移除", "Remove"), role: .destructive) {
+                    store.remove(note)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: 底部超清透玻璃胶囊工具栏（8 个图标间距严格均衡）
+
+    private var bottomFloatingToolbar: some View {
+        HStack(spacing: 10) {
+            if ui.showFormatBar {
+                Spacer(minLength: 0)
+
+                HStack(spacing: 2) {
+                    DropdownToolbarButton(
+                        isActive: editorController.selectionState.hasHeading || ui.activeOverlay == .heading,
+                        helpText: L10n.t("标题层级", "Headings")
+                    ) {
+                        HeadingGlyph()
+                    } action: {
+                        ui.toggle(.heading)
+                    }
+
+                    DropdownToolbarButton(
+                        isActive: editorController.selectionState.hasTextStyle || ui.activeOverlay == .textStyle,
+                        helpText: L10n.t("文字样式", "Text Style")
+                    ) {
+                        SerifIGlyph()
+                    } action: {
+                        ui.toggle(.textStyle)
+                    }
+
+                    FormatIconButton(
+                        isActive: editorController.selectionState.link,
+                        helpText: L10n.t("插入链接", "Insert Link")
+                    ) {
+                        Image(systemName: "link")
+                            .font(.system(size: 14.5, weight: .medium))
+                    } action: {
+                        ui.dismissOverlay()
+                        ui.linkInputText = ""
+                        ui.showLinkPrompt = true
+                    }
+
+                    FormatIconButton(
+                        isActive: false,
+                        helpText: L10n.t("插入图片", "Insert Image")
+                    ) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 14.5, weight: .medium))
+                    } action: {
+                        ui.dismissOverlay()
+                        pickImageToInsert()
+                    }
+
+                    FormatIconButton(
+                        isActive: editorController.selectionState.code,
+                        helpText: L10n.t("行内代码", "Inline Code")
+                    ) {
+                        InlineCodeGlyph()
+                    } action: {
+                        ui.dismissOverlay()
+                        editorController.execCommand("code")
+                    }
+
+                    toolbarDivider
+
+                    FormatIconButton(
+                        isActive: editorController.selectionState.codeBlock,
+                        helpText: L10n.t("代码块", "Code Block")
+                    ) {
+                        CodeBlockGlyph()
+                    } action: {
+                        ui.dismissOverlay()
+                        editorController.execCommand("codeBlock")
+                    }
+
+                    FormatIconButton(
+                        isActive: editorController.selectionState.blockquote,
+                        helpText: L10n.t("引用", "Quote")
+                    ) {
+                        QuoteGlyph()
+                    } action: {
+                        ui.dismissOverlay()
+                        editorController.execCommand("blockquote")
+                    }
+
+                    toolbarDivider
+
+                    DropdownToolbarButton(
+                        isActive: editorController.selectionState.hasList || ui.activeOverlay == .list,
+                        helpText: L10n.t("待办清单与列表", "Tasks & Lists")
+                    ) {
+                        ChecklistGlyph()
+                    } action: {
+                        ui.toggle(.list)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .frame(height: 39)
+                .background(BottomTransparentGlassCapsule())
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+
+                if chromeVisible {
+                    Button {
+                        ui.dismissOverlay()
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            ui.showFormatBar = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Color.raycastIcon)
+                            .frame(width: 39, height: 39)
+                            .background(BottomTransparentGlassCircle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("隐藏格式工具栏", "Hide formatting bar"))
+                    .transition(.opacity)
+                }
+
+                Spacer(minLength: 0)
+            } else {
+                ZStack {
+                    // 底部居中字数/字符数统计（点击切换，悬停弹出白色胶囊提示）
+                    Button {
+                        ui.showCharCount.toggle()
+                    } label: {
+                        Text(ui.showCharCount ? "\(editorController.charCount) characters" : "\(editorController.wordCount) words")
+                            .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                            .foregroundStyle(Color.raycastTitle.opacity(ui.isStatsHovered ? 0.92 : 0.66))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            ui.isStatsHovered = hovering
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if ui.isStatsHovered {
+                            Text(L10n.t("切换字符数和单词数统计", "Toggle word & character count"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .fixedSize()
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(.ultraThinMaterial)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color.raycastPanelFill)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.7)
+                                        )
+                                        .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
+                                )
+                                .offset(y: -36)
+                                .allowsHitTesting(false)
+                                .transition(.opacity.combined(with: .offset(y: 3)))
+                        }
+                    }
+
+                    // 右下角优雅衬线 T 展开按钮
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                ui.showFormatBar = true
+                            }
+                        } label: {
+                            SerifTGlyph()
+                                .foregroundStyle(Color.raycastIcon)
+                                .frame(width: 39, height: 39)
+                                .background(BottomTransparentGlassCircle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.t("显示格式工具栏", "Show formatting bar"))
+                        .opacity(chromeVisible ? 1.0 : 0.62)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.16), value: chromeVisible)
+    }
+
+    private var toolbarDivider: some View {
+        Rectangle()
+            .fill(Color.raycastCapsuleBorder)
+            .frame(width: 1, height: 15)
+            .padding(.horizontal, 4)
+    }
+
+    private func pickImageToInsert() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("选择要插入的图片", "Select Images to Insert")
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.begin { response in
+            guard response == .OK else { return }
+            for url in panel.urls {
+                if let relPath = session.importImageToAttachments(from: url) {
+                    editorController.execCommand("image", value: relPath)
+                }
+            }
+        }
+    }
+
+    private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "tiff", "svg"]
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else {
+                        url = item as? URL
+                    }
+                    guard let fileURL = url else { return }
+                    Task { @MainActor in
+                        let ext = fileURL.pathExtension.lowercased()
+                        if imageExts.contains(ext) {
+                            if let relPath = session.importImageToAttachments(from: fileURL) {
+                                editorController.execCommand("image", value: relPath)
+                            }
+                        } else if ext == "md" || ext == "markdown" {
+                            let added = store.addFiles(urls: [fileURL])
+                            if let first = added.first {
+                                session.selectNote(first)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+}
+
+// MARK: - 1:1 复刻 macOS 26 Raycast Notes 红黄绿交通灯按钮
+
+struct WindowTrafficLights: View {
+    let isWindowFocused: Bool
+    let onClose: () -> Void
+    let onMinimize: () -> Void
+    let onZoom: () -> Void
+    @StateObject private var hoverGroup = LocalState(false)
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TrafficLightDot(
+                fill: Color(red: 1.0, green: 0.37, blue: 0.34),
+                stroke: Color.black.opacity(0.14),
+                symbol: "xmark",
+                showSymbol: hoverGroup.value,
+                isActive: true,
+                action: onClose
+            )
+            TrafficLightDot(
+                fill: isWindowFocused ? Color.primary.opacity(0.08) : Color.primary.opacity(0.06),
+                stroke: Color.primary.opacity(0.16),
+                symbol: "minus",
+                showSymbol: hoverGroup.value,
+                isActive: false,
+                action: onMinimize
+            )
+            TrafficLightDot(
+                fill: isWindowFocused ? Color.primary.opacity(0.08) : Color.primary.opacity(0.06),
+                stroke: Color.primary.opacity(0.16),
+                symbol: "plus",
+                showSymbol: hoverGroup.value,
+                isActive: false,
+                action: onZoom
+            )
+        }
+        .onHover { hoverGroup.value = $0 }
+    }
+}
+
+private struct TrafficLightDot: View {
+    let fill: Color
+    let stroke: Color
+    let symbol: String
+    let showSymbol: Bool
+    let isActive: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(fill)
+                    .overlay(Circle().strokeBorder(stroke, lineWidth: 0.6))
+                if showSymbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(isActive ? Color.black.opacity(0.55) : Color.primary.opacity(0.5))
+                }
+            }
+            .frame(width: 12.5, height: 12.5)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 工具栏按钮与下拉菜单行
+
+private struct TopCapsuleButton: View {
+    let systemName: String
+    let helpText: String
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(Color.raycastIcon)
+                .frame(width: 31, height: 28)
+                .background(
+                    Capsule()
+                        .fill(hover.value ? Color.primary.opacity(0.07) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.value = $0 }
+        .help(helpText)
+    }
+}
+
+private struct DropdownToolbarButton<Content: View>: View {
+    let isActive: Bool
+    let helpText: String
+    @ViewBuilder let label: () -> Content
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                label()
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .opacity(0.80)
+            }
+            .fixedSize()
+            .foregroundStyle(isActive ? Color.raycastToolbarIconActive : Color.raycastToolbarIcon)
+            .frame(height: 30)
+            .padding(.horizontal, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hover.value = $0 }
+        .help(helpText)
+    }
+}
+
+private struct FormatIconButton<Content: View>: View {
+    let isActive: Bool
+    let helpText: String
+    @ViewBuilder let icon: () -> Content
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            icon()
+                .foregroundStyle(isActive ? Color.raycastToolbarIconActive : Color.raycastToolbarIcon)
+                .frame(width: 29, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hover.value = $0 }
+        .help(helpText)
+    }
+}
+
+private struct RaycastFormatMenuRow: View {
+    var iconText: String? = nil
+    var sfSymbol: String? = nil
+    let title: String
+    let keys: [String]
+    var isSelected: Bool = false
+    var italicIcon: Bool = false
+    let action: () -> Void
+
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Group {
+                    if let iconText {
+                        Text(iconText)
+                            .font(.system(size: 15, weight: .bold, design: italicIcon ? .serif : .default))
+                            .italic(italicIcon)
+                    } else if let sfSymbol {
+                        Image(systemName: sfSymbol)
+                            .font(.system(size: 14, weight: .medium))
+                    }
+                }
+                .foregroundStyle(Color.raycastIcon)
+                .frame(width: 20, alignment: .center)
+
+                Text(title)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 10)
+
+                ShortcutKeycaps(keys: keys)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(hover.value ? Color.raycastPanelHighlightRow : (isSelected ? Color.primary.opacity(0.05) : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.value = $0 }
+    }
+}
+
+// MARK: - 右上角「⌘ 命令面板」（支持自动聚焦 + ↑↓ 方向键 + ↩ 回车执行 + Esc 关闭）
+
+private struct CommandActionItem: Identifiable {
+    let id: String
+    let icon: String
+    let title: String
+    let keywords: String
+    let keys: [String]
+    let group: Int
+    let action: () -> Void
+}
+
+private struct CommandPalettePanel: View {
+    @ObservedObject var session: NoteWindowSession
+    @ObservedObject var store: PinnedNotesStore
+    let onDismiss: () -> Void
+    let onOpenNotesList: () -> Void
+
+    @StateObject private var query = LocalState("")
+    @StateObject private var selectedIndex = LocalState(0)
+    @StateObject private var recording = LocalState(false)
+
+    private var allActions: [CommandActionItem] {
+        var list: [CommandActionItem] = [
+            CommandActionItem(
+                id: "new-note",
+                icon: "plus",
+                title: L10n.t("新建今日日期笔记（\(store.newNoteDirectoryName)）", "New Daily Note"),
+                keywords: "new create daily today 新建 日期 创建",
+                keys: ["⌘", "N"],
+                group: 0
+            ) {
+                onDismiss()
+                if let created = store.createTodayDatedNote() {
+                    session.selectNote(created)
+                    session.editorController.focus()
+                }
+            },
+            CommandActionItem(
+                id: "pin-file",
+                icon: "doc.badge.plus",
+                title: L10n.t("固定已有 Obsidian 笔记 (.md)", "Pin Obsidian Note (.md)"),
+                keywords: "add pin open 选择 固定 添加",
+                keys: ["⌘", "O"],
+                group: 0
+            ) {
+                onDismiss()
+                store.pickMarkdownFiles { added in
+                    if let first = added.first {
+                        session.selectNote(first)
+                    }
+                }
+            },
+            CommandActionItem(
+                id: "toggle-pin-window",
+                icon: session.isAlwaysOnTop ? "pin.slash" : "pin",
+                title: session.isAlwaysOnTop ? L10n.t("取消置顶笔记", "Unfloat Window") : L10n.t("置顶笔记窗口", "Float Window on Top"),
+                keywords: "pin top float 置顶 浮窗",
+                keys: ["⇧", "⌘", "P"],
+                group: 0
+            ) {
+                session.isAlwaysOnTop.toggle()
+                onDismiss()
+            },
+            CommandActionItem(
+                id: "browse-notes",
+                icon: "square.on.square",
+                title: L10n.t("浏览笔记", "Browse Notes"),
+                keywords: "browse switch list 列表 切换 浏览",
+                keys: ["⌘", "P"],
+                group: 0
+            ) {
+                onOpenNotesList()
+            }
+        ]
+
+        if let current = session.currentNote {
+            list.append(contentsOf: [
+                CommandActionItem(
+                    id: "new-window",
+                    icon: "macwindow.badge.plus",
+                    title: L10n.t("在独立新窗口打开此笔记", "Open in New Window"),
+                    keywords: "window split 独立 多窗口 拆分",
+                    keys: ["⇧", "⌘", "N"],
+                    group: 1
+                ) {
+                    session.onOpenInNewWindow?(current)
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "open-obsidian",
+                    icon: "arrow.up.forward.app",
+                    title: L10n.t("在 Obsidian 中打开", "Open in Obsidian"),
+                    keywords: "obsidian 打开 跳转",
+                    keys: ["⇧", "⌘", "O"],
+                    group: 1
+                ) {
+                    session.openInObsidian()
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "reveal-finder",
+                    icon: "folder",
+                    title: L10n.t("在访达中显示原文件", "Reveal in Finder"),
+                    keywords: "finder folder 目录 文件",
+                    keys: ["⌥", "⌘", "R"],
+                    group: 1
+                ) {
+                    session.revealInFinder()
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "insert-task",
+                    icon: "checkmark.circle",
+                    title: L10n.t("插入待办清单 (- [ ])", "Insert Task List (- [ ])"),
+                    keywords: "task todo checkbox 任务 待办",
+                    keys: ["⇧", "⌘", "L"],
+                    group: 2
+                ) {
+                    session.editorController.execCommand("taskList")
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "copy-markdown",
+                    icon: "doc.on.clipboard",
+                    title: L10n.t("将笔记复制为 Markdown", "Copy Note as Markdown"),
+                    keywords: "copy markdown 复制",
+                    keys: ["⇧", "⌘", "C"],
+                    group: 2
+                ) {
+                    session.editorController.copyMarkdownToPasteboard()
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "copy-path",
+                    icon: "link",
+                    title: L10n.t("复制笔记文件路径", "Copy File Path"),
+                    keywords: "path link 路径 链接",
+                    keys: ["⇧", "⌘", "D"],
+                    group: 2
+                ) {
+                    session.copyPathToPasteboard()
+                    onDismiss()
+                }
+            ])
+        }
+
+        list.append(
+            CommandActionItem(
+                id: "change-save-dir",
+                icon: "folder.badge.gearshape",
+                title: L10n.t("更改新建保存目录（当前：\(store.newNoteDirectoryName)）", "Change Daily Notes Folder (\(store.newNoteDirectoryName))"),
+                keywords: "folder directory path 目录 文件夹 保存",
+                keys: [],
+                group: 3
+            ) {
+                onDismiss()
+                store.pickNewNoteDirectory()
+            }
+        )
+
+        list.append(
+            CommandActionItem(
+                id: "cycle-appearance",
+                icon: "circle.lefthalf.filled",
+                title: L10n.t("切换界面外观（当前：\(store.appearance.label)）", "Appearance (\(store.appearance.label))"),
+                keywords: "theme appearance dark light 深色 浅色 外观",
+                keys: [],
+                group: 3
+            ) {
+                let all = AppAppearance.allCases
+                if let idx = all.firstIndex(of: store.appearance) {
+                    store.appearance = all[(idx + 1) % all.count]
+                }
+            }
+        )
+
+        list.append(
+            CommandActionItem(
+                id: "cycle-language",
+                icon: "globe",
+                title: L10n.t("切换语言（当前：\(store.language.label)）", "Language (\(store.language.label))"),
+                keywords: "language locale chinese english 中文 英文 语言 切换",
+                keys: [],
+                group: 3
+            ) {
+                let all = AppLanguage.allCases
+                if let idx = all.firstIndex(of: store.language) {
+                    store.language = all[(idx + 1) % all.count]
+                }
+            }
+        )
+
+        list.append(
+            CommandActionItem(
+                id: "reopen-onboarding",
+                icon: "sparkles",
+                title: L10n.t("重新打开新手引导", "Reopen Setup Guide"),
+                keywords: "onboarding setup guide welcome 引导 新手 配置",
+                keys: [],
+                group: 3
+            ) {
+                onDismiss()
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    store.hasCompletedOnboarding = false
+                }
+            }
+        )
+
+        list.append(
+            CommandActionItem(
+                id: "quit",
+                icon: "power",
+                title: L10n.t("退出 Obsidian Notes", "Quit Obsidian Notes"),
+                keywords: "quit exit 退出",
+                keys: ["⌘", "Q"],
+                group: 3
+            ) {
+                NSApp.terminate(nil)
+            }
+        )
+
+        return list
+    }
+
+    private var filteredActions: [CommandActionItem] {
+        let q = query.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return allActions }
+        return allActions.filter {
+            $0.title.localizedCaseInsensitiveContains(q) ||
+            $0.keywords.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        FloatingGlassCard(cornerRadius: 22) {
+            VStack(spacing: 0) {
+                // 顶部自动聚焦搜索框（对齐图 3 宽松留白）
+                HStack(spacing: 8) {
+                    AutoFocusSearchField(
+                        placeholder: L10n.t("搜索操作…", "Search commands…"),
+                        text: $query.value,
+                        onMoveUp: {
+                            guard !filteredActions.isEmpty else { return }
+                            selectedIndex.value = max(0, selectedIndex.value - 1)
+                        },
+                        onMoveDown: {
+                            guard !filteredActions.isEmpty else { return }
+                            selectedIndex.value = min(filteredActions.count - 1, selectedIndex.value + 1)
+                        },
+                        onSubmit: {
+                            let idx = min(max(0, selectedIndex.value), max(0, filteredActions.count - 1))
+                            if filteredActions.indices.contains(idx) {
+                                filteredActions[idx].action()
+                            }
+                        },
+                        onCancel: onDismiss
+                    )
+                    .frame(height: 22)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+
+                Divider()
+                    .opacity(0.45)
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 2) {
+                        ForEach(Array(filteredActions.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 && filteredActions[idx - 1].group != item.group {
+                                Divider()
+                                    .opacity(0.42)
+                                    .padding(.vertical, 5)
+                                    .padding(.horizontal, 10)
+                            }
+                            CommandPaletteRow(
+                                icon: item.icon,
+                                title: item.title,
+                                keys: item.keys,
+                                isHighlighted: idx == selectedIndex.value,
+                                onHover: { selectedIndex.value = idx },
+                                action: item.action
+                            )
+                        }
+                    }
+                    .padding(8)
+                }
+                .frame(maxHeight: 356)
+
+                Divider()
+                    .opacity(0.45)
+
+                // 底部设置区：字体大小 (100% / 120% / 150%) + 全局呼出快捷键
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "textformat.size")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text(L10n.t("字体大小", "Font Size"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker("", selection: $store.fontScale) {
+                            ForEach(AppFontScale.allCases) { scale in
+                                Text(scale.label).tag(scale)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 158)
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text(L10n.t("全局呼出快捷键", "Global Hotkey"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        HotkeyRecorderButton(
+                            config: $store.hotkeyConfig,
+                            isRecording: $recording.value
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .frame(maxWidth: 336)
+        }
+        .onChange(of: query.value) { _, _ in
+            selectedIndex.value = 0
+        }
+    }
+}
+
+private struct CommandPaletteRow: View {
+    let icon: String
+    let title: String
+    let keys: [String]
+    var isHighlighted: Bool = false
+    let onHover: () -> Void
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(Color.raycastIcon)
+                    .frame(width: 22, alignment: .center)
+
+                Text(title)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                if !keys.isEmpty {
+                    ShortcutKeycaps(keys: keys)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
+                    .animation(.easeOut(duration: 0.12), value: isHighlighted)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { onHover() }
+        }
+    }
+}
+
+// MARK: - 图 1 右侧同款「浏览笔记」大圆角虚化玻璃卡片（分组：已置顶 / 笔记 + 实时字符数 + 紧凑自适应高度）
+
+private struct PinnedNotesPanel: View {
+    @ObservedObject var session: NoteWindowSession
+    @ObservedObject var store: PinnedNotesStore
+    let onDismiss: () -> Void
+    @StateObject private var search = LocalState("")
+    @StateObject private var selectedIndex = LocalState(0)
+
+    private var filteredNotes: [PinnedNote] {
+        let base: [PinnedNote]
+        if search.value.trimmingCharacters(in: .whitespaces).isEmpty {
+            base = store.notes
+        } else {
+            base = store.notes.filter {
+                $0.displayTitle.localizedCaseInsensitiveContains(search.value) ||
+                $0.folderHint.localizedCaseInsensitiveContains(search.value)
+            }
+        }
+        // 已置顶排在前面，普通笔记排在后面
+        let pinned = base.filter { $0.pinnedToTop }
+        let regular = base.filter { !$0.pinnedToTop }
+        return pinned + regular
+    }
+
+    private var pinnedNotes: [PinnedNote] {
+        filteredNotes.filter { $0.pinnedToTop }
+    }
+
+    private var regularNotes: [PinnedNote] {
+        filteredNotes.filter { !$0.pinnedToTop }
+    }
+
+    var body: some View {
+        FloatingGlassCard(cornerRadius: 22) {
+            VStack(spacing: 0) {
+                // 顶部搜索框
+                HStack(spacing: 8) {
+                    AutoFocusSearchField(
+                        placeholder: L10n.t("搜索笔记…", "Search notes…"),
+                        text: $search.value,
+                        onMoveUp: {
+                            guard !filteredNotes.isEmpty else { return }
+                            selectedIndex.value = max(0, selectedIndex.value - 1)
+                        },
+                        onMoveDown: {
+                            guard !filteredNotes.isEmpty else { return }
+                            selectedIndex.value = min(filteredNotes.count - 1, selectedIndex.value + 1)
+                        },
+                        onSubmit: {
+                            let idx = min(max(0, selectedIndex.value), max(0, filteredNotes.count - 1))
+                            if filteredNotes.indices.contains(idx) {
+                                session.selectNote(filteredNotes[idx])
+                                onDismiss()
+                            }
+                        },
+                        onCancel: onDismiss
+                    )
+                    .frame(height: 22)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+
+                Divider()
+                    .opacity(0.45)
+
+                if filteredNotes.isEmpty {
+                    VStack(spacing: 10) {
+                        Text(store.notes.isEmpty ? L10n.t("还没有固定任何笔记", "No pinned notes yet") : L10n.t("没有匹配的笔记", "No matching notes"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        if store.notes.isEmpty {
+                            Button(L10n.t("添加 Obsidian 笔记 (.md)", "Pin Obsidian Notes (.md)")) {
+                                onDismiss()
+                                store.pickMarkdownFiles { added in
+                                    if let first = added.first {
+                                        session.selectNote(first)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 26)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if !pinnedNotes.isEmpty {
+                                Text(L10n.t("已置顶", "Pinned"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, 8)
+                                    .padding(.bottom, 4)
+
+                                ForEach(Array(pinnedNotes.enumerated()), id: \.element.id) { idx, note in
+                                    PinnedNoteRow(
+                                        note: note,
+                                        isCurrent: session.currentNote?.id == note.id,
+                                        isHighlighted: idx == selectedIndex.value,
+                                        onHover: { selectedIndex.value = idx },
+                                        onSelect: {
+                                            session.selectNote(note)
+                                            onDismiss()
+                                        },
+                                        onTogglePinTop: { store.togglePinTop(note) },
+                                        onOpenNewWindow: {
+                                            session.onOpenInNewWindow?(note)
+                                            onDismiss()
+                                        },
+                                        onMoveUp: { store.moveUp(note) },
+                                        onMoveDown: { store.moveDown(note) },
+                                        onRemove: { store.remove(note) }
+                                    )
+                                }
+                            }
+
+                            if !pinnedNotes.isEmpty && !regularNotes.isEmpty {
+                                Divider()
+                                    .opacity(0.45)
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 10)
+                            }
+
+                            if !regularNotes.isEmpty {
+                                Text(L10n.t("笔记", "Notes"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, pinnedNotes.isEmpty ? 8 : 2)
+                                    .padding(.bottom, 4)
+
+                                ForEach(Array(regularNotes.enumerated()), id: \.element.id) { offset, note in
+                                    let globalIdx = pinnedNotes.count + offset
+                                    PinnedNoteRow(
+                                        note: note,
+                                        isCurrent: session.currentNote?.id == note.id,
+                                        isHighlighted: globalIdx == selectedIndex.value,
+                                        onHover: { selectedIndex.value = globalIdx },
+                                        onSelect: {
+                                            session.selectNote(note)
+                                            onDismiss()
+                                        },
+                                        onTogglePinTop: { store.togglePinTop(note) },
+                                        onOpenNewWindow: {
+                                            session.onOpenInNewWindow?(note)
+                                            onDismiss()
+                                        },
+                                        onMoveUp: { store.moveUp(note) },
+                                        onMoveDown: { store.moveDown(note) },
+                                        onRemove: { store.remove(note) }
+                                    )
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                    }
+                    // 自适应紧凑高度：不留丑陋大白空，超过 5 条自动滚动
+                    .frame(maxHeight: min(CGFloat(max(filteredNotes.count, 1)) * 66 + 44, 340))
+                }
+
+                Divider()
+                    .opacity(0.45)
+
+                HStack {
+                    Button {
+                        onDismiss()
+                        store.pickMarkdownFiles { added in
+                            if let first = added.first {
+                                session.selectNote(first)
+                            }
+                        }
+                    } label: {
+                        Label(L10n.t("固定已有笔记", "Pin Existing Note"), systemImage: "plus")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    Button {
+                        onDismiss()
+                        if let created = store.createTodayDatedNote() {
+                            session.selectNote(created)
+                            session.editorController.focus()
+                        }
+                    } label: {
+                        Label(L10n.t("新建日期笔记", "New Daily Note"), systemImage: "square.and.pencil")
+                            .font(.system(size: 12.5))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+            .frame(maxWidth: 336)
+        }
+        .onChange(of: search.value) { _, _ in
+            selectedIndex.value = 0
+        }
+    }
+}
+
+private struct PinnedNoteRow: View {
+    let note: PinnedNote
+    let isCurrent: Bool
+    let isHighlighted: Bool
+    let onHover: () -> Void
+    let onSelect: () -> Void
+    let onTogglePinTop: () -> Void
+    let onOpenNewWindow: () -> Void
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+    let onRemove: () -> Void
+
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        let meta = note.loadMetaInfo()
+
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(note.displayTitle)
+                    .font(.custom("PingFang SC", size: 14).weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    if isCurrent {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                        Text(L10n.t("当前", "Current"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(L10n.t("打开时间: \(meta.relativeTime)", "Updated: \(meta.relativeTime)"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("•")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary.opacity(0.7))
+                    Text("\(meta.charCount) characters")
+                        .font(.custom("PingFang SC", size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if hover.value || isHighlighted {
+                HStack(spacing: 6) {
+                    Button(action: onTogglePinTop) {
+                        Image(systemName: note.pinnedToTop ? "pin.slash" : "pin")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(note.pinnedToTop ? L10n.t("移出置顶分组", "Unpin from top") : L10n.t("置顶到顶部", "Pin to top"))
+
+                    Button(action: onOpenNewWindow) {
+                        Image(systemName: "uiwindow.split.2x1")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("在独立新浮窗中打开", "Open in separate window"))
+
+                    Button(action: onRemove) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("取消固定（不删除原文件）", "Unpin (keeps original file)"))
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hover.value = inside
+            if inside { onHover() }
+        }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button(note.pinnedToTop ? L10n.t("取消置顶", "Unpin") : L10n.t("置顶笔记", "Pin to Top"), action: onTogglePinTop)
+            Button(L10n.t("在新悬浮窗中打开", "Open in New Window"), action: onOpenNewWindow)
+            Divider()
+            Button(L10n.t("上移", "Move Up"), action: onMoveUp)
+            Button(L10n.t("下移", "Move Down"), action: onMoveDown)
+            Divider()
+            Button(L10n.t("取消固定（保留原文件）", "Unpin (Keep File)"), role: .destructive, action: onRemove)
+        }
+    }
+}
+
+// MARK: - 顶部标题触发的「极简小圆点日历」悬浮卡片（无杂乱数字，点击看新增/完成/计划明细）
+
+private enum CalendarFilterTab: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case added = "新增"
+    case completed = "完成"
+    var id: String { rawValue }
+}
+
+@MainActor
+private final class CalendarViewState: ObservableObject {
+    @Published var displayMonth: Date
+    /// 默认未点击（nil），不弹出任何格子的角标数字；点击某一天后才在该格子左上/右上浮现新增与完成数字
+    @Published var clickedDate: Date? = nil
+    @Published var filterTab: CalendarFilterTab = .all
+    @Published var statsByDay: [String: DayTaskSummary] = [:]
+
+    init() {
+        self.displayMonth = Date()
+    }
+
+    var activeDetailDate: Date {
+        clickedDate ?? Date()
+    }
+
+    func reload(store: PinnedNotesStore) {
+        statsByDay = CalendarStatsEngine.scan(store: store)
+    }
+
+    func shiftMonth(by delta: Int) {
+        if let next = Calendar.current.date(byAdding: .month, value: delta, to: displayMonth) {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                displayMonth = next
+            }
+        }
+    }
+
+    func jumpToToday() {
+        let now = Date()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+            displayMonth = now
+            clickedDate = now
+            filterTab = .all
+        }
+    }
+}
+
+private struct CalendarTaskPanel: View {
+    @ObservedObject var session: NoteWindowSession
+    @ObservedObject var store: PinnedNotesStore
+    let onDismiss: () -> Void
+    @StateObject private var state = CalendarViewState()
+
+    private var weekdays: [String] {
+        L10n.isChinese
+            ? ["一", "二", "三", "四", "五", "六", "日"]
+            : ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    }
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 7)
+
+    private var monthHeaderParts: (month: String, year: String) {
+        let mFmt = DateFormatter()
+        mFmt.locale = Locale(identifier: "en_US_POSIX")
+        mFmt.dateFormat = "MMMM"
+        let yFmt = DateFormatter()
+        yFmt.dateFormat = "yyyy"
+        return (mFmt.string(from: state.displayMonth), yFmt.string(from: state.displayMonth))
+    }
+
+    private var monthDays: [Date?] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2 // 周一起始
+        let comps = cal.dateComponents([.year, .month], from: state.displayMonth)
+        guard let firstOfMonth = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else {
+            return []
+        }
+
+        let firstWeekday = cal.component(.weekday, from: firstOfMonth)
+        let leadingBlanks = (firstWeekday + 5) % 7
+        var cells: [Date?] = Array(repeating: nil, count: leadingBlanks)
+        for day in range {
+            if let date = cal.date(byAdding: .day, value: day - 1, to: firstOfMonth) {
+                cells.append(date)
+            }
+        }
+        return cells
+    }
+
+    private var selectedKey: String {
+        CalendarStatsEngine.dateKey(from: state.activeDetailDate)
+    }
+
+    private var selectedSummary: DayTaskSummary {
+        state.statsByDay[selectedKey] ?? DayTaskSummary()
+    }
+
+    private var visibleItems: [CalendarTaskItem] {
+        switch state.filterTab {
+        case .all:
+            return selectedSummary.allItems
+        case .added:
+            return selectedSummary.added + selectedSummary.due
+        case .completed:
+            return selectedSummary.completed
+        }
+    }
+
+    private var selectedDateLabel: String {
+        let fmt = DateFormatter()
+        if L10n.isChinese {
+            fmt.dateFormat = "M月d日"
+        } else {
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "MMM d"
+        }
+        let base = fmt.string(from: state.activeDetailDate)
+        if Calendar.current.isDateInToday(state.activeDetailDate) {
+            return L10n.t("\(base) · 今天", "\(base) · Today")
+        }
+        return base
+    }
+
+    var body: some View {
+        FloatingGlassCard(cornerRadius: 22) {
+            VStack(spacing: 0) {
+                // 顶行：<  December 2026  >
+                HStack {
+                    Button {
+                        state.shiftMonth(by: -1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.75))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        state.jumpToToday()
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Text(monthHeaderParts.month)
+                                .font(.custom("PingFang SC", size: 17).weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(monthHeaderParts.year)
+                                .font(.custom("PingFang SC", size: 14).weight(.regular))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("点击回到今天", "Jump to today"))
+
+                    Spacer()
+
+                    Button {
+                        state.shiftMonth(by: 1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.75))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+
+                // 星期表头
+                LazyVGrid(columns: columns, spacing: 4) {
+                    ForEach(Array(weekdays.enumerated()), id: \.offset) { _, wd in
+                        Text(wd)
+                            .font(.custom("PingFang SC", size: 12).weight(.medium))
+                            .foregroundStyle(.secondary.opacity(0.82))
+                            .frame(height: 22)
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                Divider()
+                    .opacity(0.42)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+
+                // 极简小圆点日期网格（默认关闭角标数字；点击某天时在左上/右上柔和平滑浮现新增与完成数字）
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(Array(monthDays.enumerated()), id: \.offset) { _, dateOpt in
+                        if let date = dateOpt {
+                            let key = CalendarStatsEngine.dateKey(from: date)
+                            let summary = state.statsByDay[key] ?? DayTaskSummary()
+                            let isClicked = state.clickedDate.map { Calendar.current.isDate(date, inSameDayAs: $0) } ?? false
+                            CalendarDayCell(
+                                date: date,
+                                summary: summary,
+                                isSelected: isClicked,
+                                isToday: Calendar.current.isDateInToday(date)
+                            ) {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+                                    if isClicked {
+                                        state.clickedDate = nil
+                                    } else {
+                                        state.clickedDate = date
+                                    }
+                                    state.filterTab = .all
+                                }
+                            }
+                        } else {
+                            Color.clear.frame(height: 38)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+
+                Divider()
+                    .opacity(0.42)
+
+                // 选中日期的统计胶囊（可点击筛选）与明细列表
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Text(selectedDateLabel)
+                            .font(.custom("PingFang SC", size: 13).weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                        Spacer()
+
+                        // 新增统计（含到期计数提示，点击可筛选）
+                        CalendarStatPill(
+                            color: Color(red: 0.09, green: 0.45, blue: 0.94),
+                            text: selectedSummary.due.isEmpty
+                                ? L10n.t("新增 \(selectedSummary.added.count)", "Added \(selectedSummary.added.count)")
+                                : L10n.t("新增 \(selectedSummary.added.count) · 到期 \(selectedSummary.due.count)", "Added \(selectedSummary.added.count) · Due \(selectedSummary.due.count)"),
+                            isSelected: state.filterTab == .added
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                state.filterTab = (state.filterTab == .added) ? .all : .added
+                            }
+                        }
+
+                        // 完成统计（点击可筛选）
+                        CalendarStatPill(
+                            color: Color(red: 0.14, green: 0.72, blue: 0.42),
+                            text: L10n.t("完成 \(selectedSummary.completed.count)", "Done \(selectedSummary.completed.count)"),
+                            isSelected: state.filterTab == .completed
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                state.filterTab = (state.filterTab == .completed) ? .all : .completed
+                            }
+                        }
+                    }
+
+                    if visibleItems.isEmpty {
+                        Text(selectedSummary.hasAny ? L10n.t("该分类下暂无任务", "No tasks in this filter") : L10n.t("当天暂无新增或完成的任务记录", "No added or completed tasks on this day"))
+                            .font(.custom("PingFang SC", size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 3)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(visibleItems) { item in
+                                    CalendarTaskPreviewRow(item: item) {
+                                        openSourceNote(item.sourceURL)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(height: min(CGFloat(visibleItems.count) * 30, 124))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .frame(maxWidth: 344)
+        }
+        .onAppear {
+            state.reload(store: store)
+        }
+    }
+
+    private func openSourceNote(_ url: URL) {
+        let added = store.addFiles(urls: [url])
+        if let target = added.first {
+            session.selectNote(target)
+        }
+        onDismiss()
+    }
+}
+
+private struct CalendarStatPill: View {
+    let color: Color
+    let text: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 5.5, height: 5.5)
+                Text(text)
+                    .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                    .foregroundStyle(isSelected ? Color.white : color)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(
+                Capsule().fill(isSelected ? color : color.opacity(0.11))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct CalendarDayCell: View {
+    let date: Date
+    let summary: DayTaskSummary
+    let isSelected: Bool
+    let isToday: Bool
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    private var dayNumber: String {
+        "\(Calendar.current.component(.day, from: date))"
+    }
+
+    private var isPast: Bool {
+        let startOfToday = Calendar.current.startOfDay(for: Date())
+        return date < startOfToday
+    }
+
+    private var addedTotal: Int {
+        summary.added.count + summary.due.count
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                VStack(spacing: 4) {
+                    Text(dayNumber)
+                        .font(.custom("PingFang SC", size: 14.5).weight(isToday || isSelected ? .semibold : .regular))
+                        .foregroundStyle(
+                            isSelected
+                                ? Color.accentColor
+                                : (isToday ? Color.primary : (isPast && !summary.hasAny ? Color.secondary.opacity(0.60) : Color.primary.opacity(0.88)))
+                        )
+
+                    // 极简小圆点指示：蓝点 = 有新增/到期，绿点 = 有完成
+                    HStack(spacing: 3.5) {
+                        if summary.hasAddedOrDue {
+                            Circle()
+                                .fill(Color(red: 0.14, green: 0.50, blue: 0.96))
+                                .frame(width: 4.5, height: 4.5)
+                        }
+                        if summary.hasCompleted {
+                            Circle()
+                                .fill(Color(red: 0.15, green: 0.74, blue: 0.43))
+                                .frame(width: 4.5, height: 4.5)
+                        }
+                    }
+                    .frame(height: 5)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 38)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(cellBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? Color.accentColor.opacity(0.62) : (isToday ? Color.primary.opacity(0.12) : Color.clear),
+                            lineWidth: isSelected ? 1.2 : 0.8
+                        )
+                )
+                .shadow(
+                    color: isSelected ? Color.black.opacity(0.06) : Color.clear,
+                    radius: 4, x: 0, y: 1.5
+                )
+
+                // 左上角柔和新增数字角标（默认关闭，仅点击选中且 > 0 时轻盈弹出）
+                if isSelected && addedTotal > 0 {
+                    DayCornerBadge(
+                        count: addedTotal,
+                        textColor: Color(red: 0.12, green: 0.46, blue: 0.90),
+                        fillColor: Color(red: 0.91, green: 0.95, blue: 1.0)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .offset(x: -4, y: -5)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                }
+
+                // 右上角柔和完成数字角标（默认关闭，仅点击选中且 > 0 时轻盈弹出）
+                if isSelected && summary.completed.count > 0 {
+                    DayCornerBadge(
+                        count: summary.completed.count,
+                        textColor: Color(red: 0.10, green: 0.58, blue: 0.34),
+                        fillColor: Color(red: 0.90, green: 0.98, blue: 0.93)
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .offset(x: 4, y: -5)
+                    .transition(.scale(scale: 0.5).combined(with: .opacity))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .zIndex(isSelected ? 10 : 0)
+        .onHover { hover.value = $0 }
+    }
+
+    private var cellBackground: Color {
+        if isSelected {
+            return Color.white.opacity(0.82)
+        }
+        if isToday {
+            return Color.primary.opacity(0.055)
+        }
+        if hover.value {
+            return Color.primary.opacity(0.05)
+        }
+        return Color.clear
+    }
+}
+
+private struct DayCornerBadge: View {
+    let count: Int
+    let textColor: Color
+    let fillColor: Color
+
+    var body: some View {
+        Text("\(count)")
+            .font(.custom("PingFang SC", size: 9.5).weight(.semibold))
+            .foregroundStyle(textColor)
+            .frame(minWidth: 15, minHeight: 15)
+            .padding(.horizontal, count >= 10 ? 3 : 0)
+            .background(
+                Capsule()
+                    .fill(fillColor)
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.92), lineWidth: 1.0)
+            )
+            .shadow(color: Color.black.opacity(0.09), radius: 2, x: 0, y: 1)
+    }
+}
+
+private struct CalendarTaskPreviewRow: View {
+    let item: CalendarTaskItem
+    let onTap: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    private var badgeInfo: (text: String, color: Color) {
+        switch item.kind {
+        case .completed:
+            return (L10n.t("完成", "Done"), Color(red: 0.14, green: 0.72, blue: 0.42))
+        case .added:
+            return item.isCompleted
+                ? (L10n.t("已完", "Done"), Color(red: 0.14, green: 0.72, blue: 0.42))
+                : (L10n.t("新增", "Added"), Color(red: 0.09, green: 0.45, blue: 0.94))
+        case .due:
+            if item.isCompleted {
+                let shortDate = item.completedDate.map { String($0.suffix(5)) } ?? ""
+                return (shortDate.isEmpty ? L10n.t("已完", "Done") : L10n.t("已完 \(shortDate)", "Done \(shortDate)"), Color(red: 0.14, green: 0.72, blue: 0.42))
+            }
+            return (L10n.t("到期", "Due"), Color(red: 0.90, green: 0.52, blue: 0.10))
+        }
+    }
+
+    var body: some View {
+        let badge = badgeInfo
+
+        Button(action: onTap) {
+            HStack(spacing: 7) {
+                Text(badge.text)
+                    .font(.custom("PingFang SC", size: 10).weight(.semibold))
+                    .foregroundStyle(badge.color)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(badge.color.opacity(0.12))
+                    )
+
+                Text(item.text)
+                    .font(.custom("PingFang SC", size: 12.5))
+                    .foregroundStyle(item.isCompleted ? Color.secondary : Color.primary.opacity(0.90))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                Text(item.sourceTitle)
+                    .font(.custom("PingFang SC", size: 10.5))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.value = $0 }
+    }
+}
+
+// MARK: - 快捷键录制器
+
+@MainActor
+private final class HotkeyMonitorBox: ObservableObject {
+    nonisolated(unsafe) var monitor: Any?
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+}
+
+struct HotkeyRecorderButton: View {
+    @Binding var config: HotkeyConfig
+    @Binding var isRecording: Bool
+    @StateObject private var monitorBox = HotkeyMonitorBox()
+
+    var body: some View {
+        Button {
+            if isRecording {
+                stopRecording()
+            } else {
+                startRecording()
+            }
+        } label: {
+            Text(isRecording ? L10n.t("请按组合键…", "Press shortcut…") : config.displayString)
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isRecording ? Color.accentColor.opacity(0.16) : Color.raycastKeycapFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(isRecording ? Color.accentColor : Color.raycastKeycapBorder, lineWidth: 0.8)
+                )
+        }
+        .buttonStyle(.plain)
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording() {
+        isRecording = true
+        monitorBox.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == UInt16(kVK_Escape) {
+                stopRecording()
+                return nil
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            var carbonMods: UInt32 = 0
+            if flags.contains(.command) { carbonMods |= UInt32(cmdKey) }
+            if flags.contains(.option) { carbonMods |= UInt32(optionKey) }
+            if flags.contains(.control) { carbonMods |= UInt32(controlKey) }
+            if flags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
+
+            guard carbonMods != 0 else { return nil }
+            config = HotkeyConfig(keyCode: UInt32(event.keyCode), modifiers: carbonMods)
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        isRecording = false
+        if let monitor = monitorBox.monitor {
+            NSEvent.removeMonitor(monitor)
+            monitorBox.monitor = nil
+        }
+    }
+}
+
+// MARK: - 插入链接弹窗
+
+private struct LinkInsertSheet: View {
+    @StateObject private var urlState: LocalState<String>
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+
+    init(initialURL: String, onConfirm: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+        _urlState = StateObject(wrappedValue: LocalState(initialURL))
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L10n.t("插入链接", "Insert Link"))
+                .font(.system(size: 14, weight: .semibold))
+            TextField("https://example.com", text: $urlState.value)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    submit()
+                }
+            HStack {
+                Spacer()
+                Button(L10n.t("取消", "Cancel"), action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button(L10n.t("确定", "Insert"), action: submit)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 300)
+    }
+
+    private func submit() {
+        let trimmed = urlState.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            onConfirm("")
+        } else if trimmed.contains("://") {
+            onConfirm(trimmed)
+        } else {
+            onConfirm("https://\(trimmed)")
+        }
+    }
+}

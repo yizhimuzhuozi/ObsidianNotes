@@ -1,0 +1,1108 @@
+:root {
+  --font-scale: 1;
+  --text-primary: #111113;
+  --text-checked: rgba(17, 17, 19, 0.44);
+  --text-secondary: #525257;
+  --text-muted: rgba(17, 17, 19, 0.40);
+  --accent: #0f6df0;
+  --accent-checked-ring: #669ee8;
+  --accent-checked-fill: #5a94e4;
+  --code-bg: rgba(0, 0, 0, 0.048);
+  --code-border: rgba(0, 0, 0, 0.06);
+  --hr-color: rgba(0, 0, 0, 0.09);
+  --selection-bg: rgba(15, 109, 240, 0.18);
+
+  /* 浅色语法高亮配色（贴近 Raycast / Xcode） */
+  --hljs-keyword: #9b2393;
+  --hljs-type: #1c6dd0;
+  --hljs-string: #c41a16;
+  --hljs-number: #1c00cf;
+  --hljs-comment: #707f8c;
+  --hljs-func: #326d74;
+  --hljs-attr: #643820;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text-primary: #f5f5f7;
+    --text-checked: rgba(245, 245, 247, 0.44);
+    --text-secondary: #a1a1a6;
+    --text-muted: rgba(245, 245, 247, 0.44);
+    --accent: #3b93ff;
+    --accent-checked-ring: #6aa9f7;
+    --accent-checked-fill: #5b9ff5;
+    --code-bg: rgba(255, 255, 255, 0.08);
+    --code-border: rgba(255, 255, 255, 0.09);
+    --hr-color: rgba(255, 255, 255, 0.12);
+    --selection-bg: rgba(59, 147, 255, 0.28);
+
+    --hljs-keyword: #fc5fa3;
+    --hljs-type: #5dd8ff;
+    --hljs-string: #fc6a5d;
+    --hljs-number: #d0bf69;
+    --hljs-comment: #7f8c98;
+    --hljs-func: #67b7a4;
+    --hljs-attr: #d9c97c;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 100%;
+  height: auto;
+  background: transparent;
+  color: var(--text-primary);
+  /* 中英文与数字统一使用 PingFang SC */
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", sans-serif;
+  font-size: calc(16.2px * var(--font-scale));
+  font-weight: 500;
+  line-height: 1.48;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar,
+*::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  background: transparent !important;
+}
+
+::selection {
+  background: var(--selection-bg);
+}
+
+/* 顶部笔记页面大标题行（带左侧折叠三角，一键隐藏页面所有内容） */
+#note-header-row {
+  position: relative;
+  margin: 20px 24px 8px 24px;
+}
+
+#note-header-row.hidden {
+  display: none;
+}
+
+#note-header-title {
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: calc(26px * var(--font-scale));
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  user-select: text;
+}
+
+#editor-root {
+  min-height: 100%;
+  width: 100%;
+  transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+#editor-root.note-entering {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+#editor-root.page-folded-hidden {
+  display: none !important;
+}
+
+@keyframes contentReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+#editor-root.page-unfolding {
+  animation: contentReveal 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ProseMirror {
+  min-height: calc(100vh - 76px);
+  padding: 2px 24px 104px 24px;
+  outline: none;
+  caret-color: var(--accent);
+  word-break: break-word;
+}
+
+.ProseMirror > * {
+  animation: contentReveal 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 可折叠 H1/H2/H3 与页面标题行：默认隐藏三角，鼠标移入标题行平滑浮现，折叠态常驻方底 ▸ */
+.foldable-heading-row {
+  position: relative;
+  display: block;
+}
+
+.foldable-heading-row .heading-fold-btn {
+  position: absolute;
+  left: -23px;
+  top: 50%;
+  transform: translateY(-50%) scale(0.88);
+  width: 20px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(20, 20, 23, 0.48);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 160ms ease, transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 150ms ease, color 150ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  .foldable-heading-row .heading-fold-btn {
+    color: rgba(245, 245, 247, 0.54);
+  }
+}
+
+.foldable-heading-row:hover .heading-fold-btn {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+  color: rgba(20, 20, 23, 0.68);
+}
+
+.foldable-heading-row .heading-fold-btn:hover {
+  background: rgba(0, 0, 0, 0.055);
+}
+
+@media (prefers-color-scheme: dark) {
+  .foldable-heading-row:hover .heading-fold-btn {
+    color: rgba(245, 245, 247, 0.82);
+  }
+  .foldable-heading-row .heading-fold-btn:hover {
+    background: rgba(255, 255, 255, 0.10);
+  }
+}
+
+.foldable-heading-row .heading-fold-btn svg {
+  transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* 折叠收起态：同样默认隐藏三角，仅鼠标移到标题行时平滑浮现右指 ▸ 与浅灰小方底 */
+.foldable-heading-row.is-folded .heading-fold-btn {
+  opacity: 0;
+  transform: translateY(-50%) scale(0.88);
+  background: rgba(0, 0, 0, 0.065);
+  color: rgba(20, 20, 23, 0.72);
+}
+
+.foldable-heading-row.is-folded:hover .heading-fold-btn {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
+@media (prefers-color-scheme: dark) {
+  .foldable-heading-row.is-folded .heading-fold-btn {
+    background: rgba(255, 255, 255, 0.13);
+    color: rgba(245, 245, 247, 0.82);
+  }
+}
+
+.foldable-heading-row.is-folded .heading-fold-btn svg {
+  transform: rotate(-90deg);
+}
+
+.folded-block-hidden {
+  display: none !important;
+}
+
+.ProseMirror h1 {
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: calc(26px * var(--font-scale));
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: -0.02em;
+  margin: 14px 0 8px 0;
+  color: var(--text-primary);
+}
+
+.ProseMirror h2 {
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: calc(20px * var(--font-scale));
+  font-weight: 600;
+  line-height: 1.30;
+  letter-spacing: -0.015em;
+  margin: 16px 0 8px 0;
+  color: var(--text-primary);
+}
+
+.ProseMirror h3 {
+  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: calc(17px * var(--font-scale));
+  font-weight: 600;
+  line-height: 1.36;
+  margin: 14px 0 6px 0;
+  color: var(--text-primary);
+}
+
+.ProseMirror p {
+  margin: 0 0 7px 0;
+}
+
+.ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--text-muted);
+  pointer-events: none;
+  height: 0;
+}
+
+/* ================================
+   Obsidian 同款完成日期图标：极简深灰小圆角方框 + 纤细白对勾（原 .md 保留 ✅ 字符）
+   ================================ */
+.obsidian-done-emoji {
+  display: inline-block;
+  width: calc(13px * var(--font-scale));
+  height: calc(13px * var(--font-scale));
+  color: transparent;
+  font-size: 0;
+  line-height: 0;
+  overflow: hidden;
+  vertical-align: -2px;
+  margin: 0 2px;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='1' width='14' height='14' rx='3' fill='%234a4a4f'/%3E%3Cpath d='M4.3 8.2L6.9 10.8L11.8 5.4' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  opacity: 0.85;
+  transition: opacity 140ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-done-emoji {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='1' width='14' height='14' rx='3' fill='%238e8e93'/%3E%3Cpath d='M4.3 8.2L6.9 10.8L11.8 5.4' fill='none' stroke='%231c1c1e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] .obsidian-done-emoji {
+  opacity: 0.56;
+}
+
+/* ================================
+   任务列表复选框（加大项间距以清晰区分每一条独立任务）
+   ================================ */
+.ProseMirror ul[data-type="taskList"] {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 14px 0;
+}
+
+.ProseMirror ul[data-type="taskList"] ul[data-type="taskList"] {
+  margin: 8px 0 2px 0;
+  padding-left: calc(22px * var(--font-scale));
+}
+
+.ProseMirror ul[data-type="taskList"] > li {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: calc(9px * var(--font-scale));
+  margin: 13px 0;
+  list-style: none;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label {
+  flex: 0 0 auto;
+  margin-top: calc(4px * var(--font-scale));
+  user-select: none;
+  -webkit-user-select: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: calc(16px * var(--font-scale));
+  height: calc(16px * var(--font-scale));
+  margin: 0;
+  padding: 0;
+  border-radius: calc(5.5px * var(--font-scale));
+  border: 1.5px solid var(--accent);
+  background: transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: border-color 180ms ease, transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 150ms ease;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:hover {
+  background: rgba(15, 109, 240, 0.09);
+  transform: scale(1.06);
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:active {
+  transform: scale(0.86);
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]::after {
+  content: "";
+  display: block;
+  width: calc(9px * var(--font-scale));
+  height: calc(9px * var(--font-scale));
+  border-radius: calc(2.8px * var(--font-scale));
+  background-color: var(--accent-checked-fill);
+  transform: scale(0);
+  opacity: 0;
+  transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 160ms ease;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:checked {
+  border-color: var(--accent-checked-ring);
+  background: transparent;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:checked::after {
+  transform: scale(1);
+  opacity: 1;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ProseMirror ul[data-type="taskList"] > li > div > p {
+  margin: 0 0 2px 0;
+  transition: color 140ms ease, opacity 140ms ease;
+}
+
+/* 已完成任务整体稍微变灰（含链接、图标以及嵌套的无序列表备注） */
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] > div > p {
+  color: var(--text-checked);
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] > div > p a {
+  opacity: 0.54;
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] ul:not([data-type="taskList"]) > li,
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] ul:not([data-type="taskList"]) > li > p {
+  color: var(--text-checked);
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] ul:not([data-type="taskList"]) > li a {
+  opacity: 0.54;
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] ul:not([data-type="taskList"]) > li::before {
+  opacity: 0.42;
+}
+
+/* 嵌套普通无序子列表 */
+.ProseMirror ul:not([data-type="taskList"]) {
+  list-style: none;
+  padding-left: 4px;
+  margin: 6px 0 3px 0;
+}
+
+.ProseMirror ul:not([data-type="taskList"]) ul:not([data-type="taskList"]) {
+  padding-left: 18px;
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li {
+  position: relative;
+  padding-left: 18px;
+  margin: 5px 0;
+  color: var(--text-primary);
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.62em;
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 50%;
+  background-color: var(--accent);
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li > p {
+  margin: 0 0 2px 0;
+  color: var(--text-primary);
+}
+
+.ProseMirror ol {
+  padding-left: 22px;
+  margin: 6px 0 8px 0;
+}
+
+.ProseMirror ol > li::marker {
+  color: var(--accent);
+}
+
+.ProseMirror li > p {
+  margin: 0 0 2px 0;
+}
+
+/* ================================
+   引用块：100% 对齐图 3/4 Raycast 蓝色竖线 + 紧凑清晰正文
+   ================================ */
+.ProseMirror blockquote {
+  margin: 6px 0 10px 0;
+  padding: 1px 0 1px 11px;
+  border-left: 2px solid var(--accent);
+  color: var(--text-primary);
+}
+
+.ProseMirror blockquote p {
+  margin: 0 0 2px 0;
+}
+
+.ProseMirror blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+/* ================================
+   行内代码 & Raycast 同款代码块（自动语法高亮 + 右上角语言选择/复制）
+   ================================ */
+.ProseMirror code {
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+  background: var(--code-bg);
+  padding: 1.5px 5px;
+  border-radius: 5px;
+}
+
+.raycast-codeblock {
+  position: relative;
+  margin: 10px 0 14px 0;
+  border-radius: 11px;
+  background: var(--code-bg);
+  border: 0.75px solid var(--code-border);
+  overflow: hidden;
+}
+
+.raycast-codeblock-toolbar {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 3;
+  opacity: 0.72;
+  transition: opacity 140ms ease;
+}
+
+.raycast-codeblock:hover .raycast-codeblock-toolbar,
+.raycast-codeblock:focus-within .raycast-codeblock-toolbar {
+  opacity: 1;
+}
+
+.raycast-code-lang-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.raycast-code-lang-wrap:hover {
+  background: rgba(128, 128, 128, 0.12);
+  color: var(--text-primary);
+}
+
+.raycast-code-lang-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.raycast-code-lang-chevron {
+  display: inline-flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.raycast-code-lang-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.raycast-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.raycast-code-copy-btn:hover {
+  background: rgba(128, 128, 128, 0.14);
+  color: var(--text-primary);
+}
+
+.raycast-codeblock pre {
+  margin: 0;
+  padding: 32px 14px 14px 14px;
+  background: transparent;
+  overflow-x: auto;
+  white-space: pre;
+  scrollbar-width: none;
+}
+
+.raycast-codeblock pre code {
+  background: none;
+  padding: 0;
+  border-radius: 0;
+  font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  font-size: calc(12.8px * var(--font-scale));
+  font-weight: 450;
+  line-height: 1.58;
+  white-space: pre;
+  color: var(--text-primary);
+}
+
+/* Highlight.js 语法高亮色 */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-meta,
+.hljs-literal {
+  color: var(--hljs-keyword);
+}
+
+.hljs-type,
+.hljs-title.class_,
+.hljs-built_in {
+  color: var(--hljs-type);
+}
+
+.hljs-string,
+.hljs-regexp,
+.hljs-template-tag {
+  color: var(--hljs-string);
+}
+
+.hljs-number {
+  color: var(--hljs-number);
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--hljs-comment);
+}
+
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: var(--hljs-func);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-variable {
+  color: var(--hljs-attr);
+}
+
+/* ================================
+   Raycast 同款图片展示：居中 + 双击快速查看提示 + 左右拖拽缩放手柄
+   ================================ */
+.raycast-image-wrapper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 12px 0 14px 0;
+  user-select: none;
+}
+
+.raycast-image-hint {
+  margin-bottom: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.72);
+  border: 0.75px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+  opacity: 0;
+  transform: translateY(3px);
+  pointer-events: none;
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  .raycast-image-hint {
+    background: rgba(45, 45, 50, 0.82);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+}
+
+.raycast-image-wrapper:hover .raycast-image-hint,
+.raycast-image-wrapper.is-selected .raycast-image-hint {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.raycast-image-box {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  width: 72%;
+  border-radius: 10px;
+  overflow: hidden;
+  transition: box-shadow 140ms ease;
+}
+
+.raycast-image-wrapper.is-selected .raycast-image-box {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.raycast-image-box img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.raycast-resize-handle {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 5px;
+  height: 44px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 0.75px solid rgba(0, 0, 0, 0.20);
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.22);
+  cursor: ew-resize;
+  opacity: 0;
+  transition: opacity 140ms ease, transform 120ms ease;
+  z-index: 4;
+}
+
+.raycast-resize-handle.left {
+  left: 7px;
+}
+
+.raycast-resize-handle.right {
+  right: 7px;
+}
+
+.raycast-image-wrapper:hover .raycast-resize-handle,
+.raycast-image-wrapper.is-selected .raycast-resize-handle,
+.raycast-image-wrapper.is-resizing .raycast-resize-handle {
+  opacity: 1;
+}
+
+.raycast-resize-handle:hover {
+  transform: translateY(-50%) scaleY(1.08);
+}
+
+/* 链接 */
+.ProseMirror a {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2.5px;
+  cursor: pointer;
+}
+
+.ProseMirror a:hover {
+  opacity: 0.82;
+}
+
+/* =========================================================
+ * Notion 风格：精简行内链接（提及 Mention）
+ * - 限制紧凑宽度（最多约 185px 自动省略），在待办任务项中与复选框和前后文字严丝合缝同一行，绝不掉行错位
+ * ========================================================= */
+.notion-link-mention {
+  display: inline;
+  padding: 1px 4px 1px 3px;
+  margin: 0 2px 0 0;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1.48;
+  white-space: nowrap;
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.notion-link-mention:hover {
+  background: rgba(0, 0, 0, 0.055);
+}
+
+.notion-link-mention.is-selected {
+  box-shadow: 0 0 0 1.5px rgba(15, 109, 240, 0.45);
+  background: rgba(15, 109, 240, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  .notion-link-mention:hover {
+    background: rgba(255, 255, 255, 0.09);
+  }
+}
+
+.notion-mention-icon {
+  width: 15px;
+  height: 15px;
+  margin-right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: -2.5px;
+  color: var(--text-secondary);
+}
+
+.notion-mention-icon img {
+  width: 15px;
+  height: 15px;
+  border-radius: 3.5px;
+  object-fit: contain;
+  display: block;
+}
+
+.notion-mention-title {
+  display: inline-block;
+  max-width: min(190px, 60vw);
+  vertical-align: bottom;
+  font-size: calc(15px * var(--font-scale));
+  font-weight: 600;
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-decoration-color: rgba(20, 20, 23, 0.28);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-color-scheme: dark) {
+  .notion-mention-title {
+    text-decoration-color: rgba(245, 245, 247, 0.34);
+  }
+}
+
+/* 已完成任务中的提及同步柔和变灰 */
+ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-title {
+  color: var(--text-checked);
+}
+ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon {
+  opacity: 0.52;
+}
+
+/* =========================================================
+ * Notion 风格：书签大卡片（左侧封面图 + 右侧图标/标题/摘要/网址）
+ * ========================================================= */
+.notion-bookmark-card {
+  display: flex;
+  align-items: stretch;
+  margin: 10px 0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(0, 0, 0, 0.09);
+  cursor: pointer;
+  min-height: 104px;
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+
+.notion-bookmark-card:hover {
+  background: rgba(255, 255, 255, 0.90);
+  border-color: rgba(0, 0, 0, 0.14);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+}
+
+.notion-bookmark-card.is-selected {
+  border-color: rgba(15, 109, 240, 0.55);
+  box-shadow: 0 0 0 2px rgba(15, 109, 240, 0.16);
+}
+
+@media (prefers-color-scheme: dark) {
+  .notion-bookmark-card {
+    background: rgba(255, 255, 255, 0.065);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+  .notion-bookmark-card:hover {
+    background: rgba(255, 255, 255, 0.095);
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+}
+
+.notion-bookmark-cover {
+  flex: 0 0 32%;
+  min-width: 112px;
+  max-width: 176px;
+  background: rgba(0, 0, 0, 0.04);
+  position: relative;
+  overflow: hidden;
+}
+
+.notion-bookmark-cover.hidden {
+  display: none;
+}
+
+.notion-bookmark-cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.notion-bookmark-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 12px 15px 11px 15px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+.notion-bookmark-icon {
+  width: 18px;
+  height: 18px;
+  margin-bottom: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.notion-bookmark-icon img {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  object-fit: contain;
+  display: block;
+}
+
+.notion-bookmark-title {
+  font-size: calc(14.5px * var(--font-scale));
+  font-weight: 600;
+  line-height: 1.32;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.notion-bookmark-desc {
+  font-size: calc(12.2px * var(--font-scale));
+  font-weight: 400;
+  line-height: 1.44;
+  color: rgba(20, 20, 23, 0.62);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.notion-bookmark-url {
+  margin-top: 3px;
+  font-size: calc(11.5px * var(--font-scale));
+  font-weight: 400;
+  color: rgba(20, 20, 23, 0.42);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (prefers-color-scheme: dark) {
+  .notion-bookmark-desc {
+    color: rgba(245, 245, 247, 0.62);
+  }
+  .notion-bookmark-url {
+    color: rgba(245, 245, 247, 0.44);
+  }
+}
+
+/* =========================================================
+ * Notion 风格链接模式切换小浮条（网址 / 提及 / 书签 / 复制）
+ * ========================================================= */
+.link-mode-popover {
+  position: fixed;
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 5px;
+  border-radius: 10px;
+  background: rgba(250, 250, 252, 0.90);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 0.8px solid rgba(0, 0, 0, 0.11);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.13), 0 1px 3px rgba(0, 0, 0, 0.06);
+  opacity: 0;
+  transform: translateY(3px) scale(0.97);
+  transition: opacity 140ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  user-select: none;
+}
+
+.link-mode-popover.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.link-mode-popover.hidden {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .link-mode-popover {
+    background: rgba(40, 40, 44, 0.92);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+  }
+}
+
+.link-popover-prefix {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgba(20, 20, 23, 0.45);
+  padding: 0 6px 0 5px;
+}
+
+.link-popover-btn {
+  border: none;
+  background: transparent;
+  color: rgba(20, 20, 23, 0.78);
+  font-family: "PingFang SC", -apple-system, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.link-popover-btn:hover {
+  background: rgba(0, 0, 0, 0.065);
+  color: var(--text-primary);
+}
+
+.link-popover-btn.is-active {
+  background: rgba(15, 109, 240, 0.12);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.link-popover-divider {
+  width: 1px;
+  height: 14px;
+  margin: 0 3px;
+  background: rgba(0, 0, 0, 0.10);
+}
+
+.link-popover-icon-btn {
+  border: none;
+  background: transparent;
+  color: rgba(20, 20, 23, 0.62);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.link-popover-icon-btn:hover {
+  background: rgba(0, 0, 0, 0.065);
+  color: var(--text-primary);
+}
+
+.link-popover-rename-input {
+  width: 176px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  background: rgba(255, 255, 255, 0.86);
+  color: var(--text-primary);
+  font-family: "PingFang SC", -apple-system, sans-serif;
+  font-size: 12px;
+  outline: none;
+}
+
+.link-popover-rename-input:focus {
+  border-color: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  .link-popover-rename-input {
+    background: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #fff;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .link-popover-prefix {
+    color: rgba(245, 245, 247, 0.48);
+  }
+  .link-popover-btn {
+    color: rgba(245, 245, 247, 0.78);
+  }
+  .link-popover-btn:hover,
+  .link-popover-icon-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #fff;
+  }
+  .link-popover-btn.is-active {
+    background: rgba(59, 147, 255, 0.22);
+    color: #5ca5ff;
+  }
+  .link-popover-divider {
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .link-popover-icon-btn {
+    color: rgba(245, 245, 247, 0.68);
+  }
+}
+
+.ProseMirror hr {
+  border: none;
+  border-top: 1px solid var(--hr-color);
+  margin: 14px 0;
+}

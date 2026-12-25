@@ -1,0 +1,1029 @@
+import './style.css'
+import { Editor } from '@tiptap/core'
+import StarterKit from '@tiptap/starter-kit'
+import TaskList from '@tiptap/extension-task-list'
+import TaskItem from '@tiptap/extension-task-item'
+import Link from '@tiptap/extension-link'
+import Placeholder from '@tiptap/extension-placeholder'
+import Underline from '@tiptap/extension-underline'
+import { markdownToHtml, docToMarkdown } from './markdown.js'
+import {
+  EmojiSoftener,
+  FoldableHeading,
+  createRaycastImage,
+  createRaycastCodeBlock,
+  createLinkMention,
+  createLinkBookmark,
+  deliverLinkMeta,
+  getCachedLinkMeta,
+  normalizeUrlKey,
+  tEditor,
+} from './extensions.js'
+
+window.__obsidianLocale = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+
+let isLoadingExternal = false
+let saveTimer = null
+let lastEmittedMarkdown = ''
+
+function postToSwift(payload) {
+  try {
+    window.webkit?.messageHandlers?.bridge?.postMessage(payload)
+  } catch (err) {
+    console.warn('Swift bridge unavailable:', err)
+  }
+}
+
+function getSelectionState(editor) {
+  return {
+    h1: editor.isActive('heading', { level: 1 }),
+    h2: editor.isActive('heading', { level: 2 }),
+    h3: editor.isActive('heading', { level: 3 }),
+    bold: editor.isActive('bold'),
+    italic: editor.isActive('italic'),
+    strike: editor.isActive('strike'),
+    underline: editor.isActive('underline'),
+    code: editor.isActive('code'),
+    codeBlock: editor.isActive('codeBlock'),
+    blockquote: editor.isActive('blockquote'),
+    link: editor.isActive('link'),
+    taskList: editor.isActive('taskList'),
+    bulletList: editor.isActive('bulletList'),
+    orderedList: editor.isActive('orderedList'),
+  }
+}
+
+const RaycastImage = createRaycastImage((rawSrc) => {
+  postToSwift({ type: 'quickLookImage', src: rawSrc })
+})
+
+const RaycastCodeBlock = createRaycastCodeBlock((text) => {
+  postToSwift({ type: 'copyText', text })
+})
+
+const LinkMention = createLinkMention({
+  onOpenLink: (url) => postToSwift({ type: 'openLink', url }),
+  onRequestMeta: (url) => postToSwift({ type: 'fetchLinkMetadata', url }),
+  onHoverNode: (info) => scheduleShowLinkPopover(info, false),
+})
+
+const LinkBookmark = createLinkBookmark({
+  onOpenLink: (url) => postToSwift({ type: 'openLink', url }),
+  onRequestMeta: (url) => postToSwift({ type: 'fetchLinkMetadata', url }),
+  onHoverNode: (info) => scheduleShowLinkPopover(info, false),
+})
+
+function computeTextStats(editor) {
+  const text = editor.state.doc.textBetween(0, editor.state.doc.content.size, '\n', ' ')
+  const clean = text.replace(/\u200B/g, '')
+  const chars = clean.replace(/\n/g, '').length
+  const cjkMatches = clean.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []
+  const latinMatches = clean
+    .replace(/[\u4e00-\u9fff\u3400-\u4dbf]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+  const words = cjkMatches.length + latinMatches.length
+  return { words, chars }
+}
+
+let lastKeyboardScrollIntentAt = 0
+
+/**
+ * 光标边缘平滑跟随滚动：
+ * 仅在用户通过键盘（回车、方向键、打字）移动光标后的短暂窗口内触发，
+ * 避免鼠标点击悬浮工具条、切换链接模式或后台回填标题时把页面拉回文档底部。
+ */
+let caretScrollRAF = null
+function ensureCaretVisible(ed) {
+  if (isLoadingExternal || !ed || !ed.isFocused) return
+  if (Date.now() - lastKeyboardScrollIntentAt > 260) return
+  cancelAnimationFrame(caretScrollRAF)
+  caretScrollRAF = requestAnimationFrame(() => {
+    try {
+      const sel = ed.state.selection
+      if (!sel || !ed.view) return
+      const coords = ed.view.coordsAtPos(sel.head)
+      if (!coords) return
+      const bottomSafeMargin = 92 // 避开底部悬浮玻璃工具栏
+      const topSafeMargin = 20
+      const vh = window.innerHeight
+      if (coords.bottom > vh - bottomSafeMargin) {
+        const delta = coords.bottom - (vh - bottomSafeMargin) + 14
+        window.scrollBy({ top: delta, behavior: 'auto' })
+      } else if (coords.top < topSafeMargin) {
+        const delta = coords.top - topSafeMargin - 14
+        window.scrollBy({ top: delta, behavior: 'auto' })
+      }
+    } catch {}
+  })
+}
+
+function isStandaloneUrl(text) {
+  const trimmed = String(text || '').trim()
+  if (!trimmed || /\s/.test(trimmed)) return false
+  return /^https?:\/\/[^\s<>"{}|\\^`[\]]+$/i.test(trimmed)
+}
+
+const editor = new Editor({
+  element: document.getElementById('editor-root'),
+  extensions: [
+    StarterKit.configure({
+      heading: false,
+      codeBlock: false,
+      gapcursor: false,
+    }),
+    FoldableHeading,
+    RaycastCodeBlock,
+    RaycastImage.configure({
+      inline: false,
+      allowBase64: true,
+    }),
+    LinkMention,
+    LinkBookmark,
+    TaskList,
+    TaskItem.configure({
+      nested: true,
+    }),
+    Underline,
+    Link.configure({
+      openOnClick: false,
+      autolink: true,
+      HTMLAttributes: {
+        rel: 'noopener noreferrer',
+      },
+    }),
+    Placeholder.configure({
+      placeholder: () => tEditor('开始输入笔记，或输入 - [ ] 创建待办任务…', 'Start typing, or enter - [ ] for a task…'),
+    }),
+    EmojiSoftener,
+  ],
+  content: '<p></p>',
+  autofocus: false,
+  onUpdate({ editor, transaction }) {
+    if (isLoadingExternal || transaction?.getMeta('headingFoldOnly')) return
+    postToSwift({ type: 'statsChanged', ...computeTextStats(editor) })
+    if (!transaction?.getMeta('preserveScroll')) {
+      ensureCaretVisible(editor)
+    }
+    const md = docToMarkdown(editor.state.doc)
+    if (md === lastEmittedMarkdown) return
+
+    clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => {
+      lastEmittedMarkdown = md
+      postToSwift({ type: 'contentChanged', markdown: md })
+    }, 220)
+  },
+  onSelectionUpdate({ editor, transaction }) {
+    postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
+    if (!transaction?.getMeta('preserveScroll')) {
+      ensureCaretVisible(editor)
+    }
+  },
+  onTransaction({ editor }) {
+    postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
+  },
+  editorProps: {
+    scrollThreshold: { top: 44, bottom: 96, left: 0, right: 0 },
+    scrollMargin: { top: 44, bottom: 96, left: 0, right: 0 },
+    handlePaste(_view, event) {
+      const items = event.clipboardData?.items
+      if (items) {
+        for (const item of items) {
+          if (item.type && item.type.startsWith('image/')) {
+            const file = item.getAsFile()
+            if (file) {
+              event.preventDefault()
+              const reader = new FileReader()
+              reader.onload = () => {
+                if (typeof reader.result === 'string') {
+                  postToSwift({
+                    type: 'pasteImageBase64',
+                    dataUrl: reader.result,
+                    mimeType: item.type,
+                  })
+                }
+              }
+              reader.readAsDataURL(file)
+              return true
+            }
+          }
+        }
+      }
+
+      // 粘贴单个纯网址：先保持原网址插入，同时静默预抓元数据并弹出 Notion 式小浮条（网址 / 提及 / 书签）
+      const plain = event.clipboardData?.getData('text/plain') || ''
+      if (isStandaloneUrl(plain)) {
+        const url = plain.trim()
+        event.preventDefault()
+        const { from } = editor.state.selection
+        const linkMark = editor.schema.marks.link.create({ href: url })
+        const textNode = editor.schema.text(url, [linkMark])
+        const tr = editor.state.tr.replaceSelectionWith(textNode, false)
+        editor.view.dispatch(tr)
+
+        const to = from + url.length
+        // 预先后台抓取网页标题和图标，点击「提及」或「书签」时几乎零等待
+        postToSwift({ type: 'fetchLinkMetadata', url })
+
+        requestAnimationFrame(() => {
+          try {
+            const coords = editor.view.coordsAtPos(Math.min(to, editor.state.doc.content.size))
+            showLinkPopoverImmediate(
+              {
+                mode: 'url',
+                url,
+                title: '',
+                from,
+                to,
+                rect: {
+                  left: coords.left,
+                  right: coords.right,
+                  top: coords.top,
+                  bottom: coords.bottom,
+                },
+              },
+              true
+            )
+          } catch {}
+        })
+        return true
+      }
+
+      return false
+    },
+  },
+})
+
+// MARK: - Notion 风格链接模式切换浮条（网址 / 提及 / 书签 / 复制）
+
+const linkPopoverEl = document.createElement('div')
+linkPopoverEl.id = 'link-mode-popover'
+linkPopoverEl.className = 'link-mode-popover hidden'
+document.body.appendChild(linkPopoverEl)
+
+let activePopoverCtx = null
+let popoverHideTimer = null
+let popoverHoverOpenTimer = null
+let popoverAutoDismissTimer = null
+
+function clearPopoverTimers() {
+  clearTimeout(popoverHideTimer)
+  clearTimeout(popoverHoverOpenTimer)
+  clearTimeout(popoverAutoDismissTimer)
+}
+
+function hideLinkPopover() {
+  clearPopoverTimers()
+  isRenamingInPopover = false
+  activePopoverCtx = null
+  linkPopoverEl.classList.add('hidden')
+  linkPopoverEl.classList.remove('visible')
+}
+
+function scheduleHideLinkPopover(delay = 220) {
+  if (isRenamingInPopover) return
+  clearTimeout(popoverHoverOpenTimer)
+  clearTimeout(popoverHideTimer)
+  popoverHideTimer = setTimeout(() => {
+    if (!isRenamingInPopover) hideLinkPopover()
+  }, delay)
+}
+
+function findLinkRangeInDoc(anchorEl, url) {
+  const { state, view } = editor
+  try {
+    let pos = view.posAtDOM(anchorEl, 0)
+    if (typeof pos === 'number') {
+      const $pos = state.doc.resolve(Math.min(Math.max(pos, 0), state.doc.content.size))
+      const parentStart = $pos.start()
+      const parent = $pos.parent
+      let offset = parentStart
+      for (let i = 0; i < parent.childCount; i++) {
+        const child = parent.child(i)
+        const cFrom = offset
+        const cTo = offset + child.nodeSize
+        const lm = child.marks?.find((m) => m.type.name === 'link' && m.attrs.href === url)
+        if (lm && pos >= cFrom && pos <= cTo) {
+          // 合并相邻同 href 的文本段
+          let start = cFrom
+          let end = cTo
+          let prevIdx = i - 1
+          let backOffset = cFrom
+          while (prevIdx >= 0) {
+            const pChild = parent.child(prevIdx)
+            const pLm = pChild.marks?.find((m) => m.type.name === 'link' && m.attrs.href === url)
+            if (!pLm) break
+            backOffset -= pChild.nodeSize
+            start = backOffset
+            prevIdx -= 1
+          }
+          let nextIdx = i + 1
+          let fwdOffset = cTo
+          while (nextIdx < parent.childCount) {
+            const nChild = parent.child(nextIdx)
+            const nLm = nChild.marks?.find((m) => m.type.name === 'link' && m.attrs.href === url)
+            if (!nLm) break
+            fwdOffset += nChild.nodeSize
+            end = fwdOffset
+            nextIdx += 1
+          }
+          return { from: start, to: end, text: state.doc.textBetween(start, end) }
+        }
+        offset = cTo
+      }
+    }
+  } catch {}
+  return null
+}
+
+function convertLinkMode(ctx, targetMode) {
+  if (!ctx || !ctx.url || ctx.mode === targetMode) {
+    hideLinkPopover()
+    return
+  }
+
+  const url = ctx.url
+  const cached = getCachedLinkMeta(url)
+  const bestTitle = cached?.title || (ctx.title && ctx.title !== url ? ctx.title : '') || url
+  const { state, schema } = editor
+
+  // 先定位精确节点/选区范围
+  let from = null
+  let to = null
+  if (ctx.mode === 'mention' || ctx.mode === 'bookmark') {
+    const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+    if (pos !== null) {
+      const node = state.doc.nodeAt(pos)
+      if (node && (node.type.name === 'linkMention' || node.type.name === 'linkBookmark')) {
+        from = pos
+        to = pos + node.nodeSize
+      }
+    }
+  } else if (typeof ctx.from === 'number' && typeof ctx.to === 'number') {
+    from = ctx.from
+    to = ctx.to
+  } else if (ctx.element) {
+    const found = findLinkRangeInDoc(ctx.element, url)
+    if (found) {
+      from = found.from
+      to = found.to
+    }
+  }
+
+  if (from === null || to === null || from < 0 || to > state.doc.content.size) {
+    hideLinkPopover()
+    return
+  }
+
+  // 触发后台抓元信息（若尚未缓存）
+  if (targetMode === 'mention' || targetMode === 'bookmark') {
+    postToSwift({ type: 'fetchLinkMetadata', url })
+  }
+
+  const savedScrollY = window.scrollY
+  let tr = state.tr
+  tr.setMeta('preserveScroll', true)
+
+  if (targetMode === 'url') {
+    const linkMark = schema.marks.link.create({ href: url })
+    const textNode = schema.text(url, [linkMark])
+    if (ctx.mode === 'bookmark') {
+      const para = schema.nodes.paragraph.create(null, [textNode])
+      tr = tr.replaceWith(from, to, para)
+    } else {
+      tr = tr.replaceWith(from, to, textNode)
+    }
+  } else if (targetMode === 'mention') {
+    const mentionNode = schema.nodes.linkMention.create({
+      url,
+      title: bestTitle,
+    })
+    if (ctx.mode === 'bookmark') {
+      const para = schema.nodes.paragraph.create(null, [mentionNode])
+      tr = tr.replaceWith(from, to, para)
+    } else {
+      tr = tr.replaceWith(from, to, mentionNode)
+    }
+  } else if (targetMode === 'bookmark') {
+    const bookmarkNode = schema.nodes.linkBookmark.create({
+      url,
+      title: bestTitle,
+    })
+    const $from = state.doc.resolve(from)
+    const parent = $from.parent
+    const isTopLevelParagraph = $from.depth === 1 && parent.type.name === 'paragraph'
+    const onlyThisLinkInParent =
+      parent.type.name === 'paragraph' &&
+      state.doc.textBetween($from.start(), from).trim() === '' &&
+      state.doc.textBetween(to, $from.end()).trim() === '' &&
+      from === $from.start() &&
+      to === $from.end()
+
+    if (isTopLevelParagraph && onlyThisLinkInParent) {
+      // 独占顶层整段：直接替换为书签卡片
+      tr = tr.replaceWith($from.before(1), $from.after(1), bookmarkNode)
+    } else if ($from.depth >= 1) {
+      // 查找是否在 taskItem / listItem 中：若是，直接插在当前段落紧下方（留在当前任务项内部，绝不跑去整个列表底部）
+      let insertAfterDepth = 1
+      for (let d = $from.depth; d >= 1; d--) {
+        const ancestor = $from.node(d)
+        if (ancestor.type.name === 'paragraph' && d > 1) {
+          const container = $from.node(d - 1)
+          if (container.type.name === 'taskItem' || container.type.name === 'listItem' || container.type.name === 'blockquote') {
+            insertAfterDepth = d
+            break
+          }
+        }
+      }
+      const insertAfterPos = $from.after(insertAfterDepth)
+      tr = tr.delete(from, to)
+      const mappedInsertPos = tr.mapping.map(insertAfterPos)
+      tr = tr.insert(mappedInsertPos, bookmarkNode)
+    }
+
+    // 若书签卡片成为文档最末尾块，自动补一个空段落保证下方始终是正常竖线输入光标（彻底杜绝横线光标）
+    if (tr.doc.lastChild && tr.doc.lastChild.type.name === 'linkBookmark') {
+      tr = tr.insert(tr.doc.content.size, schema.nodes.paragraph.create())
+    }
+  }
+
+  // 禁止触发 ProseMirror 自动滚动到原光标位置，原地保持当前阅读视野纹丝不动
+  editor.view.dispatch(tr)
+  if (Math.abs(window.scrollY - savedScrollY) > 1) {
+    window.scrollTo(0, savedScrollY)
+  }
+  requestAnimationFrame(() => {
+    if (Math.abs(window.scrollY - savedScrollY) > 1) {
+      window.scrollTo(0, savedScrollY)
+    }
+  })
+  hideLinkPopover()
+}
+
+let isRenamingInPopover = false
+
+function renameLinkTarget(ctx, newTitle) {
+  const cleaned = String(newTitle || '').trim()
+  if (!ctx || !cleaned) {
+    hideLinkPopover()
+    return
+  }
+  const { state, schema } = editor
+  const savedScrollY = window.scrollY
+  let tr = state.tr
+  tr.setMeta('preserveScroll', true)
+
+  if (ctx.mode === 'mention' || ctx.mode === 'bookmark') {
+    const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+    if (pos !== null) {
+      const node = state.doc.nodeAt(pos)
+      if (node && (node.type.name === 'linkMention' || node.type.name === 'linkBookmark')) {
+        tr = tr.setNodeMarkup(pos, undefined, { ...node.attrs, title: cleaned })
+        editor.view.dispatch(tr)
+      }
+    }
+  } else {
+    let from = typeof ctx.from === 'number' ? ctx.from : null
+    let to = typeof ctx.to === 'number' ? ctx.to : null
+    if ((from === null || to === null) && ctx.element) {
+      const found = findLinkRangeInDoc(ctx.element, ctx.url)
+      if (found) {
+        from = found.from
+        to = found.to
+      }
+    }
+    if (from !== null && to !== null && from >= 0 && to <= state.doc.content.size) {
+      const linkMark = schema.marks.link.create({ href: ctx.url })
+      const textNode = schema.text(cleaned, [linkMark])
+      tr = tr.replaceWith(from, to, textNode)
+      editor.view.dispatch(tr)
+    }
+  }
+
+  if (Math.abs(window.scrollY - savedScrollY) > 1) {
+    window.scrollTo(0, savedScrollY)
+  }
+  hideLinkPopover()
+}
+
+function renderRenameInputInPopover(ctx) {
+  clearPopoverTimers()
+  isRenamingInPopover = true
+  linkPopoverEl.innerHTML = ''
+
+  const cached = getCachedLinkMeta(ctx.url)
+  const initialTitle =
+    (ctx.title && ctx.title !== ctx.url ? ctx.title : '') ||
+    cached?.title ||
+    ctx.url
+
+  const input = document.createElement('input')
+  input.type = 'text'
+  input.className = 'link-popover-rename-input'
+  input.value = initialTitle
+  input.placeholder = tEditor('输入自定义显示名称…', 'Custom display name…')
+
+  const confirmBtn = document.createElement('button')
+  confirmBtn.type = 'button'
+  confirmBtn.className = 'link-popover-btn is-active'
+  confirmBtn.textContent = tEditor('确定', 'Save')
+
+  const doSave = () => {
+    isRenamingInPopover = false
+    renameLinkTarget(ctx, input.value)
+  }
+
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation()
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      doSave()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      isRenamingInPopover = false
+      hideLinkPopover()
+    }
+  })
+
+  confirmBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+  })
+  confirmBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    doSave()
+  })
+
+  linkPopoverEl.appendChild(input)
+  linkPopoverEl.appendChild(confirmBtn)
+
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (rect) {
+    positionLinkPopover(rect, false)
+  }
+
+  requestAnimationFrame(() => {
+    input.focus()
+    input.select()
+  })
+}
+
+function renderLinkPopover(ctx, isFromPaste) {
+  isRenamingInPopover = false
+  const modeItems = [
+    { key: 'url', label: tEditor('网址', 'URL') },
+    { key: 'mention', label: tEditor('提及', 'Mention') },
+    { key: 'bookmark', label: tEditor('书签', 'Bookmark') },
+  ]
+
+  linkPopoverEl.innerHTML = ''
+  if (isFromPaste) {
+    const prefix = document.createElement('span')
+    prefix.className = 'link-popover-prefix'
+    prefix.textContent = tEditor('显示为', 'Paste as')
+    linkPopoverEl.appendChild(prefix)
+  }
+
+  for (const item of modeItems) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = `link-popover-btn${ctx.mode === item.key ? ' is-active' : ''}`
+    btn.textContent = item.label
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    btn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      convertLinkMode(ctx, item.key)
+    })
+    linkPopoverEl.appendChild(btn)
+  }
+
+  const divider = document.createElement('span')
+  divider.className = 'link-popover-divider'
+  linkPopoverEl.appendChild(divider)
+
+  // 修改链接显示名称按钮（小铅笔图标）
+  const renameBtn = document.createElement('button')
+  renameBtn.type = 'button'
+  renameBtn.className = 'link-popover-icon-btn'
+  renameBtn.title = tEditor('修改名称', 'Rename')
+  renameBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.4L13.6 4.6L5.4 12.8L2.5 13.5L3.2 10.6L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`
+  renameBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+  })
+  renameBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    renderRenameInputInPopover(ctx)
+  })
+  linkPopoverEl.appendChild(renameBtn)
+
+  const copyBtn = document.createElement('button')
+  copyBtn.type = 'button'
+  copyBtn.className = 'link-popover-icon-btn'
+  copyBtn.title = tEditor('复制网址', 'Copy URL')
+  copyBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="8.5" height="8.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11 5V3.5C11 2.67 10.33 2 9.5 2H3.5C2.67 2 2 2.67 2 3.5V9.5C2 10.33 2.67 11 3.5 11H5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
+  copyBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+  })
+  copyBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    postToSwift({ type: 'copyText', text: ctx.url })
+    hideLinkPopover()
+  })
+  linkPopoverEl.appendChild(copyBtn)
+}
+
+function positionLinkPopover(anchorRect, preferBelow) {
+  linkPopoverEl.classList.remove('hidden')
+  const popRect = linkPopoverEl.getBoundingClientRect()
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const margin = 12
+
+  let left = anchorRect.left + (anchorRect.right - anchorRect.left) / 2 - popRect.width / 2
+  left = Math.max(margin, Math.min(vw - popRect.width - margin, left))
+
+  let top
+  if (preferBelow) {
+    top = anchorRect.bottom + 8
+    if (top + popRect.height > vh - 76) {
+      top = anchorRect.top - popRect.height - 8
+    }
+  } else {
+    top = anchorRect.top - popRect.height - 8
+    if (top < 10) {
+      top = anchorRect.bottom + 8
+    }
+  }
+
+  linkPopoverEl.style.left = `${Math.round(left)}px`
+  linkPopoverEl.style.top = `${Math.round(top)}px`
+  requestAnimationFrame(() => {
+    linkPopoverEl.classList.add('visible')
+  })
+}
+
+function showLinkPopoverImmediate(ctx, isFromPaste) {
+  clearPopoverTimers()
+  activePopoverCtx = ctx
+  renderLinkPopover(ctx, isFromPaste)
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (!rect) return
+  positionLinkPopover(rect, isFromPaste)
+
+  if (isFromPaste) {
+    popoverAutoDismissTimer = setTimeout(() => {
+      hideLinkPopover()
+    }, 6000)
+  }
+}
+
+function scheduleShowLinkPopover(ctx, isFromPaste) {
+  if (isRenamingInPopover) return
+  clearTimeout(popoverHideTimer)
+  clearTimeout(popoverHoverOpenTimer)
+  if (activePopoverCtx && activePopoverCtx.element === ctx.element && activePopoverCtx.mode === ctx.mode) {
+    return
+  }
+  popoverHoverOpenTimer = setTimeout(() => {
+    if (!isRenamingInPopover) showLinkPopoverImmediate(ctx, isFromPaste)
+  }, 150)
+}
+
+linkPopoverEl.addEventListener('mouseenter', () => {
+  clearTimeout(popoverHideTimer)
+  clearTimeout(popoverAutoDismissTimer)
+})
+linkPopoverEl.addEventListener('mouseleave', () => {
+  scheduleHideLinkPopover(200)
+})
+
+// 监听普通链接 <a>、提及、书签的悬停，丝滑唤出模式切换浮条
+const editorRootEl = document.getElementById('editor-root')
+
+editorRootEl?.addEventListener('mouseover', (e) => {
+  const rawTarget = e.target
+  const el = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement
+  const anchor = el?.closest?.('a')
+  if (anchor && anchor.closest('.ProseMirror')) {
+    const href = anchor.getAttribute('href') || anchor.href
+    if (href) {
+      scheduleShowLinkPopover(
+        {
+          mode: 'url',
+          url: href,
+          title: anchor.textContent || '',
+          element: anchor,
+        },
+        false
+      )
+    }
+    return
+  }
+})
+
+editorRootEl?.addEventListener('mouseout', (e) => {
+  const rawTarget = e.target
+  const el = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement
+  const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card')
+  if (!interactive) return
+  const related = e.relatedTarget
+  if (related instanceof Element && (interactive.contains(related) || linkPopoverEl.contains(related))) {
+    return
+  }
+  scheduleHideLinkPopover(240)
+})
+
+window.addEventListener('scroll', () => {
+  if (activePopoverCtx) hideLinkPopover()
+}, { passive: true })
+
+// 复选框点击时立即同步写回
+document.addEventListener('change', (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.type === 'checkbox') {
+    setTimeout(() => {
+      if (isLoadingExternal) return
+      clearTimeout(saveTimer)
+      const md = docToMarkdown(editor.state.doc)
+      lastEmittedMarkdown = md
+      postToSwift({ type: 'contentChanged', markdown: md })
+    }, 20)
+  }
+})
+
+// 阻止浏览器默认拖放文件整页跳转（由原生 Swift 层精准接管图片与 .md 拖入）
+window.addEventListener('dragover', (e) => {
+  e.preventDefault()
+})
+window.addEventListener('drop', (e) => {
+  e.preventDefault()
+})
+
+// 快捷键支持 + 按键时自动收起粘贴浮条并确保光标滚入视野
+document.addEventListener('keydown', (e) => {
+  if (activePopoverCtx) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      hideLinkPopover()
+      return
+    }
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1) {
+      hideLinkPopover()
+    }
+  }
+
+  // 仅当键盘输入、回车、方向键或删除键触发时才开启边缘自动跟随滚动
+  if (
+    !e.metaKey &&
+    !e.ctrlKey &&
+    (e.key === 'Enter' ||
+      e.key === 'ArrowDown' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'PageDown' ||
+      e.key === 'PageUp' ||
+      e.key === 'Backspace' ||
+      e.key === 'Delete' ||
+      e.key.length === 1)
+  ) {
+    lastKeyboardScrollIntentAt = Date.now()
+    if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp') {
+      ensureCaretVisible(editor)
+    }
+  }
+
+  const meta = e.metaKey
+  const alt = e.altKey
+  const shift = e.shiftKey
+
+  if (meta && alt && !shift) {
+    if (e.code === 'Digit1') { e.preventDefault(); editor.chain().focus().toggleHeading({ level: 1 }).run(); return }
+    if (e.code === 'Digit2') { e.preventDefault(); editor.chain().focus().toggleHeading({ level: 2 }).run(); return }
+    if (e.code === 'Digit3') { e.preventDefault(); editor.chain().focus().toggleHeading({ level: 3 }).run(); return }
+    if (e.code === 'Digit0') { e.preventDefault(); editor.chain().focus().setParagraph().run(); return }
+  }
+  if (meta && shift && !alt) {
+    if (e.code === 'KeyL') { e.preventDefault(); editor.chain().focus().toggleTaskList().run(); return }
+    if (e.code === 'KeyX') { e.preventDefault(); editor.chain().focus().toggleStrike().run(); return }
+    if (e.code === 'Digit8') { e.preventDefault(); editor.chain().focus().toggleBulletList().run(); return }
+    if (e.code === 'Digit7') { e.preventDefault(); editor.chain().focus().toggleOrderedList().run(); return }
+  }
+  if (meta && !alt && !shift && e.code === 'KeyK') {
+    e.preventDefault()
+    postToSwift({ type: 'toggleCommandPalette' })
+  }
+})
+
+const headerRowEl = document.getElementById('note-header-row')
+const headerTitleEl = document.getElementById('note-header-title')
+const headerFoldBtnEl = document.getElementById('note-header-fold-btn')
+let isPageFolded = false
+
+// 可靠拦截普通链接左键单击（兼容聚焦/失焦、任务项内部、Text 节点；拖动选区或按住 Option 时允许编辑不跳转）
+let linkMouseDownPos = null
+editorRootEl?.addEventListener('mousedown', (e) => {
+  if (activePopoverCtx && !(e.target instanceof Element && linkPopoverEl.contains(e.target))) {
+    hideLinkPopover()
+  }
+  if (e.button === 0) {
+    linkMouseDownPos = { x: e.clientX, y: e.clientY }
+  } else {
+    linkMouseDownPos = null
+  }
+}, true)
+
+editorRootEl?.addEventListener('click', (e) => {
+  if (e.button !== 0 || e.altKey || e.shiftKey) return
+  if (linkMouseDownPos) {
+    const dx = Math.abs(e.clientX - linkMouseDownPos.x)
+    const dy = Math.abs(e.clientY - linkMouseDownPos.y)
+    if (dx > 5 || dy > 5) return
+  }
+  const sel = window.getSelection()
+  if (sel && !sel.isCollapsed && sel.toString().length > 0) return
+  const rawTarget = e.target
+  const el = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement
+  const anchor = el?.closest?.('a')
+  const href = anchor?.getAttribute('href') || anchor?.href
+  if (anchor && href) {
+    e.preventDefault()
+    e.stopPropagation()
+    postToSwift({ type: 'openLink', url: href })
+  }
+}, true)
+
+function setPageFolded(folded) {
+  const wasFolded = isPageFolded
+  isPageFolded = Boolean(folded)
+  headerRowEl?.classList.toggle('is-folded', isPageFolded)
+  editorRootEl?.classList.toggle('page-folded-hidden', isPageFolded)
+  if (wasFolded && !isPageFolded && editorRootEl) {
+    editorRootEl.classList.remove('page-unfolding')
+    void editorRootEl.offsetWidth
+    editorRootEl.classList.add('page-unfolding')
+  }
+}
+
+headerFoldBtnEl?.addEventListener('click', (e) => {
+  e.preventDefault()
+  e.stopPropagation()
+  setPageFolded(!isPageFolded)
+})
+
+function updateHeaderTitle(markdown, noteTitle) {
+  if (!headerRowEl || !headerTitleEl) return
+  setPageFolded(false)
+  const trimmed = (markdown || '').trimStart()
+  if (!noteTitle || /^#\s+/.test(trimmed)) {
+    headerTitleEl.textContent = ''
+    headerRowEl.classList.add('hidden')
+  } else {
+    headerTitleEl.textContent = noteTitle
+    headerRowEl.classList.remove('hidden')
+  }
+}
+
+window.ObsidianEditor = {
+  loadMarkdown(markdown, noteTitle) {
+    isLoadingExternal = true
+    window.__obsidianExternalLoading = true
+    clearTimeout(saveTimer)
+    hideLinkPopover()
+    try {
+      updateHeaderTitle(markdown, noteTitle)
+      const html = markdownToHtml(markdown || '')
+      editorRootEl?.classList.add('note-entering')
+      editor.commands.setContent(html, false)
+      // 若文档最末尾是书签卡片或图片，静默补一个空段，避免末尾点击出现横线光标
+      if (editor.state.doc.lastChild && editor.state.doc.lastChild.type.name === 'linkBookmark') {
+        const endTr = editor.state.tr.insert(editor.state.doc.content.size, editor.schema.nodes.paragraph.create())
+        endTr.setMeta('preserveScroll', true)
+        editor.view.dispatch(endTr)
+      }
+      requestAnimationFrame(() => {
+        editorRootEl?.classList.remove('note-entering')
+      })
+      lastEmittedMarkdown = docToMarkdown(editor.state.doc)
+      postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
+      postToSwift({ type: 'statsChanged', ...computeTextStats(editor) })
+    } finally {
+      setTimeout(() => {
+        isLoadingExternal = false
+        window.__obsidianExternalLoading = false
+      }, 40)
+    }
+  },
+
+  receiveLinkMetadata(meta) {
+    if (!meta) return
+    deliverLinkMeta(meta)
+  },
+
+  setFontScale(scale) {
+    const val = Number(scale) || 1
+    document.documentElement.style.setProperty('--font-scale', String(val))
+  },
+
+  setLocale(lang) {
+    window.__obsidianLocale = String(lang || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    if (headerFoldBtnEl) {
+      headerFoldBtnEl.title = tEditor('折叠 / 展开全部内容', 'Collapse / expand all content')
+    }
+    document.querySelectorAll('.raycast-image-hint').forEach((el) => {
+      el.textContent = tEditor('双击以快速查看', 'Double-click for Quick Look')
+    })
+    document.querySelectorAll('.heading-fold-btn').forEach((el) => {
+      if (el !== headerFoldBtnEl) {
+        el.title = tEditor('折叠 / 展开标题内容', 'Collapse / expand section')
+      }
+    })
+    document.querySelectorAll('.raycast-code-copy-btn').forEach((el) => {
+      el.title = tEditor('复制代码', 'Copy code')
+    })
+    editor.view.dispatch(editor.view.state.tr)
+  },
+
+  getMarkdown() {
+    return docToMarkdown(editor.state.doc)
+  },
+
+  focus() {
+    editor.commands.focus('end')
+  },
+
+  execCommand(cmd, value) {
+    const chain = editor.chain().focus()
+    switch (cmd) {
+      case 'paragraph':
+        chain.setParagraph().run()
+        break
+      case 'heading':
+        chain.toggleHeading({ level: Number(value) || 1 }).run()
+        break
+      case 'bold':
+        chain.toggleBold().run()
+        break
+      case 'italic':
+        chain.toggleItalic().run()
+        break
+      case 'strike':
+        chain.toggleStrike().run()
+        break
+      case 'underline':
+        chain.toggleUnderline().run()
+        break
+      case 'code':
+        chain.toggleCode().run()
+        break
+      case 'codeBlock':
+        chain.toggleCodeBlock().run()
+        break
+      case 'blockquote':
+        chain.toggleBlockquote().run()
+        break
+      case 'taskList':
+        chain.toggleTaskList().run()
+        break
+      case 'bulletList':
+        chain.toggleBulletList().run()
+        break
+      case 'orderedList':
+        chain.toggleOrderedList().run()
+        break
+      case 'link':
+        if (value) {
+          chain.extendMarkRange('link').setLink({ href: String(value) }).run()
+        } else {
+          chain.unsetLink().run()
+        }
+        break
+      case 'image':
+        if (value) {
+          chain.setImage({ src: String(value) }).run()
+        }
+        break
+      case 'hr':
+        chain.setHorizontalRule().run()
+        break
+      case 'undo':
+        chain.undo().run()
+        break
+      case 'redo':
+        chain.redo().run()
+        break
+    }
+  },
+}
+
+postToSwift({ type: 'ready' })

@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Build outputs & Release bundles (upload Release/*.zip via GitHub Releases)
+*.app/
+Release/
+
+# Frontend dependencies
+editor/node_modules/
+editor/dist/
+npm-debug.log*

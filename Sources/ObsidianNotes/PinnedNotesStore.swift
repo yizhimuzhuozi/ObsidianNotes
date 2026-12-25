@@ -1,0 +1,392 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+@MainActor
+final class PinnedNotesStore: ObservableObject {
+    static let shared = PinnedNotesStore()
+
+    @Published var notes: [PinnedNote] = [] {
+        didSet { saveNotes() }
+    }
+
+    @Published var lastSelectedNoteID: UUID? {
+        didSet {
+            if let id = lastSelectedNoteID {
+                UserDefaults.standard.set(id.uuidString, forKey: Keys.lastSelectedNoteID)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.lastSelectedNoteID)
+            }
+        }
+    }
+
+    @Published var defaultAlwaysOnTop: Bool {
+        didSet { UserDefaults.standard.set(defaultAlwaysOnTop, forKey: Keys.defaultAlwaysOnTop) }
+    }
+
+    @Published var appearance: AppAppearance {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: Keys.appearance)
+            applyAppearance()
+        }
+    }
+
+    @Published var language: AppLanguage {
+        didSet {
+            UserDefaults.standard.set(language.rawValue, forKey: Keys.language)
+            onLanguageChanged?(language)
+        }
+    }
+
+    @Published var fontScale: AppFontScale {
+        didSet {
+            UserDefaults.standard.set(fontScale.rawValue, forKey: Keys.fontScale)
+        }
+    }
+
+    @Published var hotkeyConfig: HotkeyConfig {
+        didSet {
+            if let data = try? JSONEncoder().encode(hotkeyConfig) {
+                UserDefaults.standard.set(data, forKey: Keys.hotkeyConfig)
+            }
+            onHotkeyChanged?(hotkeyConfig)
+        }
+    }
+
+    /// 新建日期笔记默认保存目录（同时用于任务日历扫描）
+    @Published var newNoteDirectoryPath: String {
+        didSet {
+            UserDefaults.standard.set(newNoteDirectoryPath, forKey: Keys.newNoteDirectory)
+        }
+    }
+
+    /// 粘贴/拖入图片时在笔记同级自动创建的附件子目录名（默认 Attachments）
+    @Published var attachmentFolderName: String {
+        didSet {
+            let cleaned = Self.sanitizeFolderName(attachmentFolderName)
+            UserDefaults.standard.set(cleaned, forKey: Keys.attachmentFolderName)
+        }
+    }
+
+    /// 是否已完成首次启动引导
+    @Published var hasCompletedOnboarding: Bool {
+        didSet {
+            UserDefaults.standard.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding)
+        }
+    }
+
+    var sanitizedAttachmentFolderName: String {
+        Self.sanitizeFolderName(attachmentFolderName)
+    }
+
+    var newNoteDirectoryName: String {
+        let name = URL(fileURLWithPath: newNoteDirectoryPath).lastPathComponent
+        return name.isEmpty ? "ObsidianNotes" : name
+    }
+
+    var displayNewNoteDirectoryPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if newNoteDirectoryPath.hasPrefix(home) {
+            return "~" + newNoteDirectoryPath.dropFirst(home.count)
+        }
+        return newNoteDirectoryPath
+    }
+
+    var onHotkeyChanged: ((HotkeyConfig) -> Void)?
+    var onLanguageChanged: ((AppLanguage) -> Void)?
+
+    private enum Keys {
+        static let notes = "ObsidianNotes.pinnedNotes.v1"
+        static let lastSelectedNoteID = "ObsidianNotes.lastSelectedNoteID.v1"
+        static let defaultAlwaysOnTop = "ObsidianNotes.defaultAlwaysOnTop.v1"
+        static let appearance = "ObsidianNotes.appearance.v1"
+        static let language = L10n.languageDefaultsKey
+        static let fontScale = "ObsidianNotes.fontScale.v1"
+        static let hotkeyConfig = "ObsidianNotes.hotkeyConfig.v1"
+        static let lastFolder = "ObsidianNotes.lastFolder.v1"
+        static let newNoteDirectory = "ObsidianNotes.newNoteDirectory.v1"
+        static let attachmentFolderName = "ObsidianNotes.attachmentFolderName.v1"
+        static let hasCompletedOnboarding = "ObsidianNotes.hasCompletedOnboarding.v1"
+    }
+
+    private static var defaultFallbackDirectoryPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents/ObsidianNotes", isDirectory: true).path
+    }
+
+    /// 探测本机是否存在 Obsidian iCloud 文档根目录（仅用于引导/选择面板的默认起始位置，不含任何硬编码个人路径）
+    static func suggestedPickerStartDirectory() -> URL {
+        let fm = FileManager.default
+        let iCloudObsidian = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/iCloud~md~obsidian/Documents", isDirectory: true)
+        if fm.fileExists(atPath: iCloudObsidian.path) {
+            return iCloudObsidian
+        }
+        return fm.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true)
+    }
+
+    static func sanitizeFolderName(_ raw: String) -> String {
+        let trimmed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+        return trimmed.isEmpty ? "Attachments" : trimmed
+    }
+
+    private init() {
+        if UserDefaults.standard.object(forKey: Keys.defaultAlwaysOnTop) == nil {
+            self.defaultAlwaysOnTop = true
+        } else {
+            self.defaultAlwaysOnTop = UserDefaults.standard.bool(forKey: Keys.defaultAlwaysOnTop)
+        }
+
+        if let raw = UserDefaults.standard.string(forKey: Keys.appearance),
+           let parsed = AppAppearance(rawValue: raw) {
+            self.appearance = parsed
+        } else {
+            self.appearance = .system
+        }
+
+        if let rawLang = UserDefaults.standard.string(forKey: Keys.language),
+           let parsedLang = AppLanguage(rawValue: rawLang) {
+            self.language = parsedLang
+        } else {
+            self.language = .system
+        }
+
+        let savedScale = UserDefaults.standard.integer(forKey: Keys.fontScale)
+        self.fontScale = AppFontScale(rawValue: savedScale) ?? .scale100
+
+        if let data = UserDefaults.standard.data(forKey: Keys.hotkeyConfig),
+           let decoded = try? JSONDecoder().decode(HotkeyConfig.self, from: data) {
+            self.hotkeyConfig = decoded
+        } else {
+            self.hotkeyConfig = .defaultConfig
+        }
+
+        let savedDir = UserDefaults.standard.string(forKey: Keys.newNoteDirectory)
+        let resolvedDir: String
+        if let savedDir, !savedDir.isEmpty {
+            resolvedDir = savedDir
+        } else {
+            resolvedDir = Self.defaultFallbackDirectoryPath
+        }
+        self.newNoteDirectoryPath = resolvedDir
+
+        if let savedAttach = UserDefaults.standard.string(forKey: Keys.attachmentFolderName), !savedAttach.isEmpty {
+            self.attachmentFolderName = Self.sanitizeFolderName(savedAttach)
+        } else {
+            // 兼容旧配置目录里已存在的 Z_Attachments，否则全新用户默认 Attachments
+            let legacyDir = URL(fileURLWithPath: resolvedDir).appendingPathComponent("Z_Attachments")
+            if FileManager.default.fileExists(atPath: legacyDir.path) {
+                self.attachmentFolderName = "Z_Attachments"
+            } else {
+                self.attachmentFolderName = "Attachments"
+            }
+        }
+
+        var loadedNotes: [PinnedNote] = []
+        if let data = UserDefaults.standard.data(forKey: Keys.notes),
+           let decoded = try? JSONDecoder().decode([PinnedNote].self, from: data) {
+            loadedNotes = decoded
+        }
+        self.notes = loadedNotes
+
+        if let str = UserDefaults.standard.string(forKey: Keys.lastSelectedNoteID),
+           let uuid = UUID(uuidString: str) {
+            self.lastSelectedNoteID = uuid
+        }
+
+        if CommandLine.arguments.contains("--onboarding") {
+            self.hasCompletedOnboarding = false
+        } else if UserDefaults.standard.object(forKey: Keys.hasCompletedOnboarding) != nil {
+            self.hasCompletedOnboarding = UserDefaults.standard.bool(forKey: Keys.hasCompletedOnboarding)
+        } else {
+            // 已有笔记或已配置目录的老用户免打扰；全新安装用户自动展示首次启动引导
+            self.hasCompletedOnboarding = !loadedNotes.isEmpty || (savedDir != nil && !(savedDir?.isEmpty ?? true))
+        }
+    }
+
+    func applyAppearance() {
+        switch appearance {
+        case .system:
+            NSApp.appearance = nil
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    @discardableResult
+    func addFiles(urls: [URL]) -> [PinnedNote] {
+        var addedOrExisting: [PinnedNote] = []
+        for url in urls {
+            let standardized = url.standardizedFileURL
+            guard standardized.pathExtension.lowercased() == "md" || standardized.pathExtension.lowercased() == "markdown" else {
+                continue
+            }
+            if let existing = notes.first(where: { $0.fileURL.standardizedFileURL.path == standardized.path }) {
+                addedOrExisting.append(existing)
+                continue
+            }
+            let bookmark = try? standardized.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            let note = PinnedNote(url: standardized, bookmarkData: bookmark)
+            notes.append(note)
+            addedOrExisting.append(note)
+            UserDefaults.standard.set(standardized.deletingLastPathComponent().path, forKey: Keys.lastFolder)
+        }
+        return addedOrExisting
+    }
+
+    func remove(_ note: PinnedNote) {
+        notes.removeAll { $0.id == note.id }
+        if lastSelectedNoteID == note.id {
+            lastSelectedNoteID = notes.first?.id
+        }
+    }
+
+    func togglePinTop(_ note: PinnedNote) {
+        guard let idx = notes.firstIndex(where: { $0.id == note.id }) else { return }
+        var updated = notes[idx]
+        updated.isPinnedTop = !updated.pinnedToTop
+        notes[idx] = updated
+    }
+
+    func move(from source: IndexSet, to destination: Int) {
+        var copy = notes
+        copy.move(fromOffsets: source, toOffset: destination)
+        notes = copy
+    }
+
+    func moveUp(_ note: PinnedNote) {
+        guard let idx = notes.firstIndex(of: note), idx > 0 else { return }
+        notes.swapAt(idx, idx - 1)
+    }
+
+    func moveDown(_ note: PinnedNote) {
+        guard let idx = notes.firstIndex(of: note), idx < notes.count - 1 else { return }
+        notes.swapAt(idx, idx + 1)
+    }
+
+    /// 弹出文件选择面板，允许多选 Obsidian 的 .md 笔记文件
+    func pickMarkdownFiles(completion: @escaping ([PinnedNote]) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("选择要固定的 Obsidian 笔记", "Select Obsidian Notes to Pin")
+        panel.message = L10n.t("可一次多选多个 Markdown (.md) 任务或笔记文件", "You can select one or more Markdown (.md) files")
+        panel.prompt = L10n.t("固定到笔记", "Pin Notes")
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if let mdType = UTType(filenameExtension: "md") {
+            panel.allowedContentTypes = [mdType, .plainText]
+        }
+        if let lastFolder = UserDefaults.standard.string(forKey: Keys.lastFolder),
+           FileManager.default.fileExists(atPath: lastFolder) {
+            panel.directoryURL = URL(fileURLWithPath: lastFolder)
+        } else if FileManager.default.fileExists(atPath: newNoteDirectoryPath) {
+            panel.directoryURL = URL(fileURLWithPath: newNoteDirectoryPath)
+        } else {
+            panel.directoryURL = Self.suggestedPickerStartDirectory()
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            guard response == .OK, let self else { return }
+            let added = self.addFiles(urls: panel.urls)
+            completion(added)
+        }
+    }
+
+    /// 一键在默认保存目录中创建今天日期命名的 .md 文件（如 2026-12-24.md），并自动固定打开
+    @discardableResult
+    func createTodayDatedNote() -> PinnedNote? {
+        let dirURL = URL(fileURLWithPath: newNoteDirectoryPath, isDirectory: true)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dirURL.path) {
+            try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        let baseName = formatter.string(from: Date())
+
+        var targetURL = dirURL.appendingPathComponent("\(baseName).md")
+        var suffix = 2
+        while fm.fileExists(atPath: targetURL.path) {
+            targetURL = dirURL.appendingPathComponent("\(baseName) \(suffix).md")
+            suffix += 1
+        }
+
+        let initialContent = "- [ ] \n"
+        do {
+            try initialContent.write(to: targetURL, atomically: true, encoding: .utf8)
+            let added = addFiles(urls: [targetURL])
+            return added.first
+        } catch {
+            return nil
+        }
+    }
+
+    /// 让用户自定义“新建日期笔记”保存目录
+    func pickNewNoteDirectory(completion: ((String) -> Void)? = nil) {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("选择新建笔记的默认保存目录", "Choose Default Folder for Daily Notes")
+        panel.message = L10n.t("⌘N 新建今日笔记会保存到这里，任务日历也会自动扫描该目录", "Daily notes (⌘N) are saved here and scanned by the task calendar")
+        panel.prompt = L10n.t("设为默认目录", "Use Folder")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if FileManager.default.fileExists(atPath: newNoteDirectoryPath) {
+            panel.directoryURL = URL(fileURLWithPath: newNoteDirectoryPath)
+        } else {
+            panel.directoryURL = Self.suggestedPickerStartDirectory()
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url, let self else { return }
+            self.newNoteDirectoryPath = url.path
+            completion?(url.path)
+        }
+    }
+
+    /// 弹出保存面板新建一个自定义名称的 .md 笔记并直接固定
+    func createNewMarkdownFile(completion: @escaping (PinnedNote?) -> Void) {
+        if let created = createTodayDatedNote() {
+            completion(created)
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = L10n.t("新建 Obsidian 笔记", "New Obsidian Note")
+        panel.prompt = L10n.t("创建并固定", "Create & Pin")
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        panel.nameFieldStringValue = "\(formatter.string(from: Date())).md"
+        if let mdType = UTType(filenameExtension: "md") {
+            panel.allowedContentTypes = [mdType]
+        }
+        panel.directoryURL = URL(fileURLWithPath: newNoteDirectoryPath)
+
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url, let self else {
+                completion(nil)
+                return
+            }
+            let initialContent = "- [ ] \n"
+            do {
+                try initialContent.write(to: url, atomically: true, encoding: .utf8)
+                let added = self.addFiles(urls: [url])
+                completion(added.first)
+            } catch {
+                completion(nil)
+            }
+        }
+    }
+
+    private func saveNotes() {
+        if let data = try? JSONEncoder().encode(notes) {
+            UserDefaults.standard.set(data, forKey: Keys.notes)
+        }
+    }
+}
