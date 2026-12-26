@@ -191,10 +191,91 @@ final class NoteWindowSession: ObservableObject, Identifiable {
 
     func openInObsidian() {
         guard let note = currentNote else { return }
-        let encodedPath = note.fileURL.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? note.fileURL.path
-        if let obsidianURL = URL(string: "obsidian://open?path=\(encodedPath)") {
+        let fileURL = note.fileURL.standardizedFileURL.resolvingSymlinksInPath()
+
+        if let vaultMatch = Self.findRegisteredObsidianVault(for: fileURL) {
+            var components = URLComponents()
+            components.scheme = "obsidian"
+            components.host = "open"
+            components.queryItems = [
+                URLQueryItem(name: "vault", value: vaultMatch.vaultName),
+                URLQueryItem(name: "file", value: vaultMatch.relativeFilePath)
+            ]
+            if let obsidianURL = components.url {
+                NSWorkspace.shared.open(obsidianURL)
+                return
+            }
+        }
+
+        // 若本机存在 obsidian.json 但当前文件不属于任何已注册的 Obsidian 仓库，给出清晰中文/英文引导，避免 Obsidian 弹 "Vault not found."
+        if Self.hasRegisteredObsidianVaults() {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = L10n.t(
+                "该笔记不在已注册的 Obsidian 仓库中",
+                "Note Is Not Inside an Obsidian Vault"
+            )
+            alert.informativeText = L10n.t(
+                "Obsidian 只能直接打开已添加为仓库（Vault）的文件夹内笔记。\n\n你可以先在 Obsidian 中通过「打开其他仓库 → 打开本地文件夹」添加「\(fileURL.deletingLastPathComponent().lastPathComponent)」，或直接用其他方式查看。",
+                "Obsidian can only open notes inside a folder registered as a Vault.\n\nOpen \"\(fileURL.deletingLastPathComponent().lastPathComponent)\" as a vault in Obsidian first, or open the file another way."
+            )
+            alert.addButton(withTitle: L10n.t("在访达中显示", "Reveal in Finder"))
+            alert.addButton(withTitle: L10n.t("用默认应用打开", "Open with Default App"))
+            alert.addButton(withTitle: L10n.t("取消", "Cancel"))
+
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                revealInFinder()
+            } else if response == .alertSecondButtonReturn {
+                NSWorkspace.shared.open(fileURL)
+            }
+            return
+        }
+
+        // 兜底：若找不到 obsidian.json（如非标准路径），使用 URLComponents 安全编码 path 尝试唤起
+        var fallback = URLComponents()
+        fallback.scheme = "obsidian"
+        fallback.host = "open"
+        fallback.queryItems = [URLQueryItem(name: "path", value: fileURL.path)]
+        if let obsidianURL = fallback.url {
             NSWorkspace.shared.open(obsidianURL)
         }
+    }
+
+    private static var obsidianConfigURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/obsidian/obsidian.json")
+    }
+
+    private static func readRegisteredVaultPaths() -> [String] {
+        guard let data = try? Data(contentsOf: obsidianConfigURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let vaults = json["vaults"] as? [String: [String: Any]] else {
+            return []
+        }
+        return vaults.values.compactMap { $0["path"] as? String }
+    }
+
+    private static func hasRegisteredObsidianVaults() -> Bool {
+        !readRegisteredVaultPaths().isEmpty
+    }
+
+    private static func findRegisteredObsidianVault(for fileURL: URL) -> (vaultName: String, relativeFilePath: String)? {
+        let targetPath = fileURL.path
+        // 若存在嵌套仓库，优先匹配路径最长的仓库
+        let vaultPaths = readRegisteredVaultPaths().sorted { $0.count > $1.count }
+        for rawVaultPath in vaultPaths {
+            let vaultURL = URL(fileURLWithPath: rawVaultPath).standardizedFileURL.resolvingSymlinksInPath()
+            let prefix = vaultURL.path.hasSuffix("/") ? vaultURL.path : vaultURL.path + "/"
+            if targetPath.hasPrefix(prefix) {
+                let relPath = String(targetPath.dropFirst(prefix.count))
+                let vaultName = vaultURL.lastPathComponent
+                if !vaultName.isEmpty && !relPath.isEmpty {
+                    return (vaultName, relPath)
+                }
+            }
+        }
+        return nil
     }
 
     func revealInFinder() {
