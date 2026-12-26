@@ -14,6 +14,8 @@
   <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-download-en-dark.svg" /><img src="assets/btn-download-en-light.svg" alt="Download macOS v0.6 Universal" height="42" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-releases-en-dark.svg" /><img src="assets/btn-releases-en-light.svg" alt="All Releases" height="42" /></picture></a>
 </p>
 
+<br />
+
 <p>
   <img src="assets/preview-notebook.png" alt="Full Markdown Notebook: Images, Quotes, Link Mentions, and Code Blocks" width="46%" />
   &nbsp;&nbsp;

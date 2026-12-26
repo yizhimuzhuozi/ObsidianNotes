@@ -10,9 +10,11 @@
 
 <p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.6-6E56CF?style=flat" alt="v0.6" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
 
-<p>
-  <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-download-zh-dark.svg" /><img src="assets/btn-download-zh-light.svg" alt="下载 macOS 版 v0.6 Universal" height="42" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-releases-zh-dark.svg" /><img src="assets/btn-releases-zh-light.svg" alt="全部版本" height="42" /></picture></a>
+<p align="center">
+  <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><img src="assets/download-banner-zh.png" alt="下载 macOS 版 Obsidian Notes Universal" width="420" /></a>
 </p>
+
+<br />
 
 <p>
   <img src="assets/preview-notebook.png" alt="完整 Markdown 笔记本：图片、引用、链接提及与代码块" width="46%" />
