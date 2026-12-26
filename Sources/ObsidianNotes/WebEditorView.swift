@@ -13,7 +13,9 @@ final class WebEditorController: ObservableObject {
     fileprivate weak var webView: WKWebView?
     var currentWebView: WKWebView? { webView }
     private var pendingMarkdown: (String, String?)?
+    private var lastLoadedContent: (String, String?)?
     private var pendingFontScale: Double?
+    private var lastFontScale: Double = 1.0
 
     /// 当前正在编辑笔记所在的基准目录（用于解析 Obsidian 相对路径图片）
     var baseDirectoryProvider: (() -> URL?)?
@@ -27,18 +29,22 @@ final class WebEditorController: ObservableObject {
     var onFetchLinkMetadata: ((String) -> Void)?
 
     func loadMarkdown(_ markdown: String, title: String? = nil) {
-        if !isReady {
+        lastLoadedContent = (markdown, title)
+        if !isReady || webView == nil {
             pendingMarkdown = (markdown, title)
             return
         }
+        pendingMarkdown = nil
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.loadMarkdown", args: [markdown, title ?? ""])
     }
 
     func setFontScale(_ scale: Double) {
-        if !isReady {
+        lastFontScale = scale
+        if !isReady || webView == nil {
             pendingFontScale = scale
             return
         }
+        pendingFontScale = nil
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setFontScale", args: [scale])
     }
 
@@ -80,13 +86,12 @@ final class WebEditorController: ObservableObject {
     fileprivate func handleReady() {
         isReady = true
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setLocale", args: [L10n.languageCode])
-        if let scale = pendingFontScale {
-            pendingFontScale = nil
-            setFontScale(scale)
-        }
-        if let pending = pendingMarkdown {
+        let scaleToApply = pendingFontScale ?? lastFontScale
+        pendingFontScale = nil
+        setFontScale(scaleToApply)
+        if let content = pendingMarkdown ?? lastLoadedContent {
             pendingMarkdown = nil
-            loadMarkdown(pending.0, title: pending.1)
+            loadMarkdown(content.0, title: content.1)
         }
     }
 
@@ -289,6 +294,8 @@ struct WebEditorView: NSViewRepresentable {
         webView.onDropImageURLs = onDropImageURLs
         Self.hideScrollbars(in: webView)
 
+        // 新建 WKWebView 尚未触发 JS ready，必须先重置 isReady，确保挂载完成后自动加载 lastLoadedContent
+        controller.isReady = false
         controller.webView = webView
 
         if let htmlURL = Bundle.module.url(forResource: "editor", withExtension: "html") {
@@ -323,6 +330,7 @@ struct WebEditorView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: NoteWKWebView, coordinator: Coordinator) {
         nsView.configuration.userContentController.removeScriptMessageHandler(forName: "bridge")
+        coordinator.handleDismantle(webView: nsView)
     }
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
@@ -330,6 +338,14 @@ struct WebEditorView: NSViewRepresentable {
 
         init(controller: WebEditorController) {
             self.controller = controller
+        }
+
+        @MainActor
+        func handleDismantle(webView: WKWebView) {
+            if controller.webView === webView {
+                controller.isReady = false
+                controller.webView = nil
+            }
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

@@ -522,7 +522,7 @@ struct OnboardingView: View {
     }
 
     private func finishOnboarding(createIfEmpty: Bool) {
-        if createIfEmpty && store.notes.isEmpty {
+        if createIfEmpty && store.notes.isEmpty && store.scanDirectoryNotes().isEmpty {
             _ = store.createTodayDatedNote()
         }
         withAnimation(.easeInOut(duration: 0.22)) {

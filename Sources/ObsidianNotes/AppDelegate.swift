@@ -177,7 +177,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let matched = store.notes.first(where: { $0.id == lastID }) {
                 return matched
             }
-            return store.notes.first
+            if let first = store.notes.first {
+                return first
+            }
+            if let firstInFolder = store.scanDirectoryNotes().first {
+                return PinnedNote(url: firstInFolder.url, isPinnedTop: false)
+            }
+            return nil
         }()
 
         let session = NoteWindowSession(
@@ -192,8 +198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openAuxiliaryWindow(for note: PinnedNote) {
-        // 如果该笔记已有独立窗口，直接激活它
-        if let existing = auxiliaryWindows.first(where: { $0.session.currentNote?.id == note.id }) {
+        // 如果该笔记已有独立窗口，直接激活它（按标准化路径判重，兼容文件夹内未固定笔记）
+        let targetPath = note.fileURL.standardizedFileURL.path
+        if let existing = auxiliaryWindows.first(where: { $0.session.currentNote?.fileURL.standardizedFileURL.path == targetPath }) {
             existing.showAndFocus()
             return
         }

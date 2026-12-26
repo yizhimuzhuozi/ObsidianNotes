@@ -384,9 +384,105 @@ final class PinnedNotesStore: ObservableObject {
         }
     }
 
+    /// 扫描用户选择的默认文件夹下全部 `.md` / `.markdown` 笔记（按最近修改时间倒序，跳过隐藏目录）
+    func scanDirectoryNotes(excludingPaths: Set<String> = []) -> [FolderNoteItem] {
+        let rootURL = URL(fileURLWithPath: newNoteDirectoryPath, isDirectory: true).standardizedFileURL
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootURL.path) else { return [] }
+
+        let keys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey, .fileSizeKey, .isHiddenKey]
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        let rootPathPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        var items: [FolderNoteItem] = []
+
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: Set(keys))
+            if values?.isDirectory == true {
+                let name = fileURL.lastPathComponent
+                if name.hasPrefix(".") || name == "node_modules" {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
+            let ext = fileURL.pathExtension.lowercased()
+            guard ext == "md" || ext == "markdown" else { continue }
+
+            let stdURL = fileURL.standardizedFileURL
+            if excludingPaths.contains(stdURL.path) { continue }
+
+            let title = stdURL.deletingPathExtension().lastPathComponent
+            let modDate = values?.contentModificationDate ?? .distantPast
+            let byteSize = values?.fileSize ?? 0
+
+            let parentPath = stdURL.deletingLastPathComponent().path
+            let relFolder: String
+            if parentPath == rootURL.path {
+                relFolder = rootURL.lastPathComponent
+            } else if parentPath.hasPrefix(rootPathPrefix) {
+                relFolder = String(parentPath.dropFirst(rootPathPrefix.count))
+            } else {
+                relFolder = stdURL.deletingLastPathComponent().lastPathComponent
+            }
+
+            items.append(
+                FolderNoteItem(
+                    url: stdURL,
+                    title: title.isEmpty ? stdURL.lastPathComponent : title,
+                    folderLabel: relFolder,
+                    modifiedAt: modDate,
+                    byteSize: byteSize
+                )
+            )
+        }
+
+        return items.sorted { $0.modifiedAt > $1.modifiedAt }
+    }
+
     private func saveNotes() {
         if let data = try? JSONEncoder().encode(notes) {
             UserDefaults.standard.set(data, forKey: Keys.notes)
         }
+    }
+}
+
+struct FolderNoteItem: Identifiable, Hashable {
+    var id: String { url.path }
+    let url: URL
+    let title: String
+    let folderLabel: String
+    let modifiedAt: Date
+    let byteSize: Int
+
+    var relativeTime: String {
+        guard modifiedAt != .distantPast else { return L10n.t("刚刚", "Just now") }
+        let cal = Calendar.current
+        if cal.isDateInToday(modifiedAt) {
+            let fmt = DateFormatter()
+            fmt.dateFormat = "HH:mm"
+            let timeStr = fmt.string(from: modifiedAt)
+            return L10n.t("今天 \(timeStr)", "Today \(timeStr)")
+        } else if cal.isDateInYesterday(modifiedAt) {
+            return L10n.t("昨天", "Yesterday")
+        } else {
+            let fmt = DateFormatter()
+            fmt.dateFormat = "MM-dd"
+            return fmt.string(from: modifiedAt)
+        }
+    }
+
+    var sizeHint: String {
+        if byteSize < 1024 {
+            return "\(byteSize) B"
+        }
+        let kb = Double(byteSize) / 1024.0
+        return String(format: "%.1f KB", kb)
     }
 }

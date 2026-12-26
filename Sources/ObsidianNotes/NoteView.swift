@@ -609,10 +609,17 @@ struct NoteView: View {
                     onMinimizeWindow: { session.onWindowMinimize?() },
                     onZoomWindow: { session.onWindowZoom?() }
                 ) {
-                    if session.currentNote == nil, let first = store.notes.first {
+                    if let current = session.currentNote {
+                        // 重新触发加载，确保新挂载的 WebEditorView 立即渲染原 .md 全部内容
+                        session.selectNote(current)
+                    } else if let first = store.notes.first {
                         session.selectNote(first)
+                    } else if let firstInDir = store.scanDirectoryNotes().first {
+                        session.selectNote(PinnedNote(url: firstInDir.url, isPinnedTop: false))
                     }
-                    session.editorController.focus()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        session.editorController.focus()
+                    }
                 }
                 .transition(.opacity)
                 .zIndex(80)
@@ -679,10 +686,14 @@ struct NoteView: View {
         .onDrop(of: [.fileURL], isTargeted: $ui.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
         }
-        .onChange(of: store.notes) { _, newNotes in
-            if let current = session.currentNote, !newNotes.contains(where: { $0.id == current.id }) {
-                session.selectNote(newNotes.first)
-            } else if session.currentNote == nil, let first = newNotes.first {
+        .onChange(of: store.notes) { oldNotes, newNotes in
+            if let current = session.currentNote {
+                let wasInOldPinned = oldNotes.contains(where: { $0.id == current.id })
+                let stillInNewPinned = newNotes.contains(where: { $0.id == current.id })
+                if wasInOldPinned && !stillInNewPinned {
+                    session.selectNote(newNotes.first)
+                }
+            } else if let first = newNotes.first {
                 session.selectNote(first)
             }
         }
@@ -2006,7 +2017,26 @@ private struct CommandPaletteRow: View {
     }
 }
 
-// MARK: - 图 1 右侧同款「浏览笔记」大圆角虚化玻璃卡片（分组：已置顶 / 笔记 + 实时字符数 + 紧凑自适应高度）
+// MARK: - 图 1 右侧同款「浏览笔记」大圆角虚化玻璃卡片（分组：已置顶 / 已固定 / 文件夹全部 .md 笔记）
+
+private enum BrowseNoteEntry: Identifiable {
+    case pinned(PinnedNote)
+    case folder(FolderNoteItem)
+
+    var id: String {
+        switch self {
+        case .pinned(let note): return "pinned:\(note.id.uuidString)"
+        case .folder(let item): return "folder:\(item.url.path)"
+        }
+    }
+
+    var standardizedPath: String {
+        switch self {
+        case .pinned(let note): return note.fileURL.standardizedFileURL.path
+        case .folder(let item): return item.url.standardizedFileURL.path
+        }
+    }
+}
 
 private struct PinnedNotesPanel: View {
     @ObservedObject var session: NoteWindowSession
@@ -2014,32 +2044,70 @@ private struct PinnedNotesPanel: View {
     let onDismiss: () -> Void
     @StateObject private var search = LocalState("")
     @StateObject private var selectedIndex = LocalState(0)
-
-    private var filteredNotes: [PinnedNote] {
-        let base: [PinnedNote]
-        if search.value.trimmingCharacters(in: .whitespaces).isEmpty {
-            base = store.notes
-        } else {
-            base = store.notes.filter {
-                $0.displayTitle.localizedCaseInsensitiveContains(search.value) ||
-                $0.folderHint.localizedCaseInsensitiveContains(search.value)
-            }
-        }
-        // 已置顶排在前面，普通笔记排在后面
-        let pinned = base.filter { $0.pinnedToTop }
-        let regular = base.filter { !$0.pinnedToTop }
-        return pinned + regular
-    }
+    @StateObject private var folderNotesState = LocalState<[FolderNoteItem]>([])
 
     private var pinnedNotes: [PinnedNote] {
-        filteredNotes.filter { $0.pinnedToTop }
+        let q = search.value.trimmingCharacters(in: .whitespaces)
+        return store.notes.filter { note in
+            guard note.pinnedToTop else { return false }
+            if q.isEmpty { return true }
+            return note.displayTitle.localizedCaseInsensitiveContains(q) ||
+                note.folderHint.localizedCaseInsensitiveContains(q)
+        }
     }
 
-    private var regularNotes: [PinnedNote] {
-        filteredNotes.filter { !$0.pinnedToTop }
+    private var regularPinnedNotes: [PinnedNote] {
+        let q = search.value.trimmingCharacters(in: .whitespaces)
+        return store.notes.filter { note in
+            guard !note.pinnedToTop else { return false }
+            if q.isEmpty { return true }
+            return note.displayTitle.localizedCaseInsensitiveContains(q) ||
+                note.folderHint.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var filteredFolderNotes: [FolderNoteItem] {
+        let pinnedPaths = Set(store.notes.map { $0.fileURL.standardizedFileURL.path })
+        let q = search.value.trimmingCharacters(in: .whitespaces)
+        return folderNotesState.value.filter { item in
+            guard !pinnedPaths.contains(item.url.standardizedFileURL.path) else { return false }
+            if q.isEmpty { return true }
+            return item.title.localizedCaseInsensitiveContains(q) ||
+                item.folderLabel.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    private var allVisibleEntries: [BrowseNoteEntry] {
+        pinnedNotes.map { .pinned($0) } +
+        regularPinnedNotes.map { .pinned($0) } +
+        filteredFolderNotes.map { .folder($0) }
+    }
+
+    private var currentNotePath: String? {
+        session.currentNote?.fileURL.standardizedFileURL.path
+    }
+
+    private func reloadFolderNotes() {
+        let pinnedPaths = Set(store.notes.map { $0.fileURL.standardizedFileURL.path })
+        folderNotesState.value = store.scanDirectoryNotes(excludingPaths: pinnedPaths)
+    }
+
+    private func openEntry(_ entry: BrowseNoteEntry) {
+        switch entry {
+        case .pinned(let note):
+            session.selectNote(note)
+        case .folder(let item):
+            let transient = PinnedNote(url: item.url, isPinnedTop: false)
+            session.selectNote(transient)
+        }
+        onDismiss()
     }
 
     var body: some View {
+        let entries = allVisibleEntries
+        let pCount = pinnedNotes.count
+        let rCount = regularPinnedNotes.count
+
         FloatingGlassCard(cornerRadius: 22) {
             VStack(spacing: 0) {
                 // 顶部搜索框
@@ -2048,18 +2116,17 @@ private struct PinnedNotesPanel: View {
                         placeholder: L10n.t("搜索笔记…", "Search notes…"),
                         text: $search.value,
                         onMoveUp: {
-                            guard !filteredNotes.isEmpty else { return }
+                            guard !entries.isEmpty else { return }
                             selectedIndex.value = max(0, selectedIndex.value - 1)
                         },
                         onMoveDown: {
-                            guard !filteredNotes.isEmpty else { return }
-                            selectedIndex.value = min(filteredNotes.count - 1, selectedIndex.value + 1)
+                            guard !entries.isEmpty else { return }
+                            selectedIndex.value = min(entries.count - 1, selectedIndex.value + 1)
                         },
                         onSubmit: {
-                            let idx = min(max(0, selectedIndex.value), max(0, filteredNotes.count - 1))
-                            if filteredNotes.indices.contains(idx) {
-                                session.selectNote(filteredNotes[idx])
-                                onDismiss()
+                            let idx = min(max(0, selectedIndex.value), max(0, entries.count - 1))
+                            if entries.indices.contains(idx) {
+                                openEntry(entries[idx])
                             }
                         },
                         onCancel: onDismiss
@@ -2072,12 +2139,16 @@ private struct PinnedNotesPanel: View {
                 Divider()
                     .opacity(0.45)
 
-                if filteredNotes.isEmpty {
+                if entries.isEmpty {
                     VStack(spacing: 10) {
-                        Text(store.notes.isEmpty ? L10n.t("还没有固定任何笔记", "No pinned notes yet") : L10n.t("没有匹配的笔记", "No matching notes"))
+                        Text(search.value.trimmingCharacters(in: .whitespaces).isEmpty
+                             ? L10n.t("还没有固定笔记，所选文件夹中也暂无 .md 文件", "No notes found in pinned list or folder")
+                             : L10n.t("没有匹配的笔记", "No matching notes"))
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
-                        if store.notes.isEmpty {
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 18)
+                        if search.value.trimmingCharacters(in: .whitespaces).isEmpty {
                             Button(L10n.t("添加 Obsidian 笔记 (.md)", "Pin Obsidian Notes (.md)")) {
                                 onDismiss()
                                 store.pickMarkdownFiles { added in
@@ -2106,7 +2177,7 @@ private struct PinnedNotesPanel: View {
                                 ForEach(Array(pinnedNotes.enumerated()), id: \.element.id) { idx, note in
                                     PinnedNoteRow(
                                         note: note,
-                                        isCurrent: session.currentNote?.id == note.id,
+                                        isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
                                         isHighlighted: idx == selectedIndex.value,
                                         onHover: { selectedIndex.value = idx },
                                         onSelect: {
@@ -2120,31 +2191,34 @@ private struct PinnedNotesPanel: View {
                                         },
                                         onMoveUp: { store.moveUp(note) },
                                         onMoveDown: { store.moveDown(note) },
-                                        onRemove: { store.remove(note) }
+                                        onRemove: {
+                                            store.remove(note)
+                                            reloadFolderNotes()
+                                        }
                                     )
                                 }
                             }
 
-                            if !pinnedNotes.isEmpty && !regularNotes.isEmpty {
+                            if !pinnedNotes.isEmpty && !regularPinnedNotes.isEmpty {
                                 Divider()
                                     .opacity(0.45)
                                     .padding(.vertical, 6)
                                     .padding(.horizontal, 10)
                             }
 
-                            if !regularNotes.isEmpty {
-                                Text(L10n.t("笔记", "Notes"))
+                            if !regularPinnedNotes.isEmpty {
+                                Text(L10n.t("已固定", "Saved"))
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 12)
                                     .padding(.top, pinnedNotes.isEmpty ? 8 : 2)
                                     .padding(.bottom, 4)
 
-                                ForEach(Array(regularNotes.enumerated()), id: \.element.id) { offset, note in
-                                    let globalIdx = pinnedNotes.count + offset
+                                ForEach(Array(regularPinnedNotes.enumerated()), id: \.element.id) { offset, note in
+                                    let globalIdx = pCount + offset
                                     PinnedNoteRow(
                                         note: note,
-                                        isCurrent: session.currentNote?.id == note.id,
+                                        isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
                                         isHighlighted: globalIdx == selectedIndex.value,
                                         onHover: { selectedIndex.value = globalIdx },
                                         onSelect: {
@@ -2158,7 +2232,55 @@ private struct PinnedNotesPanel: View {
                                         },
                                         onMoveUp: { store.moveUp(note) },
                                         onMoveDown: { store.moveDown(note) },
-                                        onRemove: { store.remove(note) }
+                                        onRemove: {
+                                            store.remove(note)
+                                            reloadFolderNotes()
+                                        }
+                                    )
+                                }
+                            }
+
+                            if (!pinnedNotes.isEmpty || !regularPinnedNotes.isEmpty) && !filteredFolderNotes.isEmpty {
+                                Divider()
+                                    .opacity(0.45)
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 10)
+                            }
+
+                            if !filteredFolderNotes.isEmpty {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                    Text(L10n.t("\(store.newNoteDirectoryName) 文件夹（\(filteredFolderNotes.count)）", "\(store.newNoteDirectoryName) (\(filteredFolderNotes.count))"))
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 12)
+                                .padding(.top, (pinnedNotes.isEmpty && regularPinnedNotes.isEmpty) ? 8 : 2)
+                                .padding(.bottom, 4)
+
+                                ForEach(Array(filteredFolderNotes.enumerated()), id: \.element.id) { offset, item in
+                                    let globalIdx = pCount + rCount + offset
+                                    FolderNoteRow(
+                                        item: item,
+                                        isCurrent: currentNotePath == item.url.standardizedFileURL.path,
+                                        isHighlighted: globalIdx == selectedIndex.value,
+                                        onHover: { selectedIndex.value = globalIdx },
+                                        onSelect: {
+                                            openEntry(.folder(item))
+                                        },
+                                        onPinToTop: {
+                                            let added = store.addFiles(urls: [item.url])
+                                            if let first = added.first, !first.pinnedToTop {
+                                                store.togglePinTop(first)
+                                            }
+                                            reloadFolderNotes()
+                                        },
+                                        onOpenNewWindow: {
+                                            let target = PinnedNote(url: item.url, isPinnedTop: false)
+                                            session.onOpenInNewWindow?(target)
+                                            onDismiss()
+                                        }
                                     )
                                 }
                             }
@@ -2166,8 +2288,8 @@ private struct PinnedNotesPanel: View {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                     }
-                    // 自适应紧凑高度：不留丑陋大白空，超过 5 条自动滚动
-                    .frame(maxHeight: min(CGFloat(max(filteredNotes.count, 1)) * 66 + 44, 340))
+                    // 自适应紧凑高度：不留丑陋大白空，条目多时流畅滚动
+                    .frame(maxHeight: min(CGFloat(max(entries.count, 1)) * 62 + 54, 380))
                 }
 
                 Divider()
@@ -2208,8 +2330,100 @@ private struct PinnedNotesPanel: View {
             }
             .frame(maxWidth: 336)
         }
+        .onAppear {
+            reloadFolderNotes()
+        }
+        .onChange(of: store.newNoteDirectoryPath) { _, _ in
+            reloadFolderNotes()
+        }
         .onChange(of: search.value) { _, _ in
             selectedIndex.value = 0
+        }
+    }
+}
+
+private struct FolderNoteRow: View {
+    let item: FolderNoteItem
+    let isCurrent: Bool
+    let isHighlighted: Bool
+    let onHover: () -> Void
+    let onSelect: () -> Void
+    let onPinToTop: () -> Void
+    let onOpenNewWindow: () -> Void
+
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title)
+                    .font(.custom("PingFang SC", size: 14).weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                HStack(spacing: 5) {
+                    if isCurrent {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                        Text(L10n.t("当前", "Current"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(item.relativeTime)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text("•")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary.opacity(0.7))
+                    Text(item.folderLabel)
+                        .font(.custom("PingFang SC", size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if hover.value || isHighlighted {
+                HStack(spacing: 6) {
+                    Button(action: onPinToTop) {
+                        Image(systemName: "pin")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("固定并置顶到顶部", "Pin to top"))
+
+                    Button(action: onOpenNewWindow) {
+                        Image(systemName: "uiwindow.split.2x1")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.raycastIcon.opacity(0.85))
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("在独立新浮窗中打开", "Open in separate window"))
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9.5)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { inside in
+            hover.value = inside
+            if inside { onHover() }
+        }
+        .onTapGesture(perform: onSelect)
+        .contextMenu {
+            Button(L10n.t("固定并置顶", "Pin to Top"), action: onPinToTop)
+            Button(L10n.t("在新悬浮窗中打开", "Open in New Window"), action: onOpenNewWindow)
         }
     }
 }
