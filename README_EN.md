@@ -103,7 +103,7 @@ Hover over any URL in your note to bring up the inline switcher:
 | **Language** | Follows system language (**English / 简体中文**), switchable live via `⌘K` or menu bar |
 
 ### Download Prebuilt App (Recommended)
-1. Download `ObsidianNotes-v0.6-macOS-Universal.zip` from [Releases](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) and unzip.
+1. Download `ObsidianNotes-v0.6-macOS-Universal.dmg` from [Releases](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) and open it.
 2. Drag `ObsidianNotes.app` into `Applications`.
 3. If macOS blocks first launch, run `xattr -cr /Applications/ObsidianNotes.app` in Terminal.
 4. Complete the 3-step onboarding flow to choose your Obsidian folder and pin your notes.
