@@ -103,8 +103,8 @@
 | **界面语言** | 自动跟随系统切换 **简体中文 / English**，也可在 `⌘K` 或菜单栏右键随时切换 |
 
 ### 直接安装（推荐）
-1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.6-macOS-Universal.zip` 并解压。
-2. 把 `ObsidianNotes.app` 拖进「应用程序（Applications）」文件夹。
+1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.6-macOS-Universal.dmg` 并双击打开。
+2. 在弹出的安装窗口中，把左侧的 `ObsidianNotes.app` 拖进右侧的「应用程序（Applications）」文件夹。
 3. 首次打开若提示无法验证开发者，在终端运行一次 `xattr -cr /Applications/ObsidianNotes.app`。
 4. 启动后跟着 **3 步首次引导** 选好你的 Obsidian 文件夹、钉上常用笔记就能直接用（以后随时可在 `⌘K` 或菜单栏右键重新打开引导）。
 
