@@ -10,13 +10,20 @@ import { markdownToHtml, docToMarkdown } from './markdown.js'
 import {
   EmojiSoftener,
   FoldableHeading,
+  SimpleTable,
+  SimpleTableRow,
+  SimpleTableHeader,
+  SimpleTableCell,
   createRaycastImage,
   createRaycastCodeBlock,
   createLinkMention,
   createLinkBookmark,
+  createWikiLink,
+  parseWikiLinkRaw,
   deliverLinkMeta,
   getCachedLinkMeta,
   normalizeUrlKey,
+  refreshCodeBlockLocaleLabels,
   tEditor,
 } from './extensions.js'
 
@@ -47,6 +54,7 @@ function getSelectionState(editor) {
     codeBlock: editor.isActive('codeBlock'),
     blockquote: editor.isActive('blockquote'),
     link: editor.isActive('link'),
+    linkHref: editor.getAttributes('link')?.href || '',
     taskList: editor.isActive('taskList'),
     bulletList: editor.isActive('bulletList'),
     orderedList: editor.isActive('orderedList'),
@@ -70,6 +78,12 @@ const LinkMention = createLinkMention({
 const LinkBookmark = createLinkBookmark({
   onOpenLink: (url) => postToSwift({ type: 'openLink', url }),
   onRequestMeta: (url) => postToSwift({ type: 'fetchLinkMetadata', url }),
+  onHoverNode: (info) => scheduleShowLinkPopover(info, false),
+})
+
+const WikiLink = createWikiLink({
+  onOpenWikiLink: (target, alias, forceObsidian) =>
+    postToSwift({ type: 'openWikiLink', target, alias, forceObsidian: Boolean(forceObsidian) }),
   onHoverNode: (info) => scheduleShowLinkPopover(info, false),
 })
 
@@ -134,6 +148,10 @@ const editor = new Editor({
       gapcursor: false,
     }),
     FoldableHeading,
+    SimpleTable,
+    SimpleTableRow,
+    SimpleTableHeader,
+    SimpleTableCell,
     RaycastCodeBlock,
     RaycastImage.configure({
       inline: false,
@@ -141,6 +159,7 @@ const editor = new Editor({
     }),
     LinkMention,
     LinkBookmark,
+    WikiLink,
     TaskList,
     TaskItem.configure({
       nested: true,
@@ -162,6 +181,7 @@ const editor = new Editor({
   autofocus: false,
   onUpdate({ editor, transaction }) {
     if (isLoadingExternal || transaction?.getMeta('headingFoldOnly')) return
+    syncHeaderTitleFromDoc(editor.state.doc, false)
     postToSwift({ type: 'statsChanged', ...computeTextStats(editor) })
     if (!transaction?.getMeta('preserveScroll')) {
       ensureCaretVisible(editor)
@@ -571,8 +591,153 @@ function renderRenameInputInPopover(ctx) {
   })
 }
 
+function updateWikiLinkTarget(ctx, rawInput) {
+  const parsed = parseWikiLinkRaw(rawInput)
+  if (!ctx || !parsed.target) {
+    hideLinkPopover()
+    return
+  }
+  const { state } = editor
+  const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+  if (pos !== null) {
+    const node = state.doc.nodeAt(pos)
+    if (node && node.type.name === 'wikiLink') {
+      const savedScrollY = window.scrollY
+      const tr = state.tr.setNodeMarkup(pos, undefined, {
+        ...node.attrs,
+        target: parsed.target,
+        alias: parsed.alias,
+      })
+      tr.setMeta('preserveScroll', true)
+      editor.view.dispatch(tr)
+      if (Math.abs(window.scrollY - savedScrollY) > 1) {
+        window.scrollTo(0, savedScrollY)
+      }
+    }
+  }
+  hideLinkPopover()
+}
+
+function renderWikiLinkEditInPopover(ctx) {
+  clearPopoverTimers()
+  isRenamingInPopover = true
+  linkPopoverEl.innerHTML = ''
+
+  const rawValue = ctx.alias ? `${ctx.target}|${ctx.alias}` : (ctx.target || '')
+  const input = document.createElement('input')
+  input.type = 'text'
+  input.className = 'link-popover-rename-input'
+  input.value = rawValue
+  input.placeholder = tEditor('笔记名 或 笔记名|显示名', 'Note or Note|Alias')
+
+  const confirmBtn = document.createElement('button')
+  confirmBtn.type = 'button'
+  confirmBtn.className = 'link-popover-btn is-active'
+  confirmBtn.textContent = tEditor('确定', 'Save')
+
+  const doSave = () => {
+    isRenamingInPopover = false
+    updateWikiLinkTarget(ctx, input.value)
+  }
+
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation()
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      doSave()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      isRenamingInPopover = false
+      hideLinkPopover()
+    }
+  })
+
+  confirmBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+  })
+  confirmBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    doSave()
+  })
+
+  linkPopoverEl.appendChild(input)
+  linkPopoverEl.appendChild(confirmBtn)
+
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (rect) {
+    positionLinkPopover(rect, false)
+  }
+
+  requestAnimationFrame(() => {
+    input.focus()
+    input.select()
+  })
+}
+
 function renderLinkPopover(ctx, isFromPaste) {
   isRenamingInPopover = false
+
+  if (ctx.mode === 'wikilink') {
+    linkPopoverEl.innerHTML = ''
+
+    const openObsidianBtn = document.createElement('button')
+    openObsidianBtn.type = 'button'
+    openObsidianBtn.className = 'link-popover-btn'
+    openObsidianBtn.textContent = tEditor('在 Obsidian 打开', 'Open in Obsidian')
+    openObsidianBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    openObsidianBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      postToSwift({ type: 'openWikiLink', target: ctx.target, alias: ctx.alias || '', forceObsidian: true })
+      hideLinkPopover()
+    })
+    linkPopoverEl.appendChild(openObsidianBtn)
+
+    const divider = document.createElement('span')
+    divider.className = 'link-popover-divider'
+    linkPopoverEl.appendChild(divider)
+
+    const editBtn = document.createElement('button')
+    editBtn.type = 'button'
+    editBtn.className = 'link-popover-icon-btn'
+    editBtn.title = tEditor('编辑双链', 'Edit WikiLink')
+    editBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.4L13.6 4.6L5.4 12.8L2.5 13.5L3.2 10.6L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`
+    editBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    editBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      renderWikiLinkEditInPopover(ctx)
+    })
+    linkPopoverEl.appendChild(editBtn)
+
+    const copyBtn = document.createElement('button')
+    copyBtn.type = 'button'
+    copyBtn.className = 'link-popover-icon-btn'
+    copyBtn.title = tEditor('复制双链', 'Copy WikiLink')
+    copyBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="8.5" height="8.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M11 5V3.5C11 2.67 10.33 2 9.5 2H3.5C2.67 2 2 2.67 2 3.5V9.5C2 10.33 2.67 11 3.5 11H5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
+    copyBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    copyBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const rawWiki = ctx.alias ? `[[${ctx.target}|${ctx.alias}]]` : `[[${ctx.target}]]`
+      postToSwift({ type: 'copyText', text: rawWiki })
+      hideLinkPopover()
+    })
+    linkPopoverEl.appendChild(copyBtn)
+    return
+  }
+
   const modeItems = [
     { key: 'url', label: tEditor('网址', 'URL') },
     { key: 'mention', label: tEditor('提及', 'Mention') },
@@ -735,7 +900,7 @@ editorRootEl?.addEventListener('mouseover', (e) => {
 editorRootEl?.addEventListener('mouseout', (e) => {
   const rawTarget = e.target
   const el = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement
-  const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card')
+  const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card, .obsidian-wiki-link')
   if (!interactive) return
   const related = e.relatedTarget
   if (related instanceof Element && (interactive.contains(related) || linkPopoverEl.contains(related))) {
@@ -829,6 +994,7 @@ const headerRowEl = document.getElementById('note-header-row')
 const headerTitleEl = document.getElementById('note-header-title')
 const headerFoldBtnEl = document.getElementById('note-header-fold-btn')
 let isPageFolded = false
+let currentNoteTitle = ''
 
 // 可靠拦截普通链接左键单击（兼容聚焦/失焦、任务项内部、Text 节点；拖动选区或按住 Option 时允许编辑不跳转）
 let linkMouseDownPos = null
@@ -881,15 +1047,32 @@ headerFoldBtnEl?.addEventListener('click', (e) => {
   setPageFolded(!isPageFolded)
 })
 
-function updateHeaderTitle(markdown, noteTitle) {
+function docStartsWithH1(doc) {
+  if (!doc) return false
+  for (let i = 0; i < doc.childCount; i++) {
+    const child = doc.child(i)
+    if (child.type.name === 'heading') {
+      return child.attrs.level === 1
+    }
+    if (child.type.name === 'paragraph' && child.textContent.trim() === '' && child.childCount === 0) {
+      continue
+    }
+    return false
+  }
+  return false
+}
+
+function syncHeaderTitleFromDoc(doc, resetFold) {
   if (!headerRowEl || !headerTitleEl) return
-  setPageFolded(false)
-  const trimmed = (markdown || '').trimStart()
-  if (!noteTitle || /^#\s+/.test(trimmed)) {
+  if (resetFold) {
+    setPageFolded(false)
+  }
+  if (!currentNoteTitle || docStartsWithH1(doc)) {
+    if (isPageFolded) setPageFolded(false)
     headerTitleEl.textContent = ''
     headerRowEl.classList.add('hidden')
   } else {
-    headerTitleEl.textContent = noteTitle
+    headerTitleEl.textContent = currentNoteTitle
     headerRowEl.classList.remove('hidden')
   }
 }
@@ -901,10 +1084,11 @@ window.ObsidianEditor = {
     clearTimeout(saveTimer)
     hideLinkPopover()
     try {
-      updateHeaderTitle(markdown, noteTitle)
+      currentNoteTitle = noteTitle || ''
       const html = markdownToHtml(markdown || '')
       editorRootEl?.classList.add('note-entering')
       editor.commands.setContent(html, false)
+      syncHeaderTitleFromDoc(editor.state.doc, true)
       // 若文档最末尾是书签卡片或图片，静默补一个空段，避免末尾点击出现横线光标
       if (editor.state.doc.lastChild && editor.state.doc.lastChild.type.name === 'linkBookmark') {
         const endTr = editor.state.tr.insert(editor.state.doc.content.size, editor.schema.nodes.paragraph.create())
@@ -951,15 +1135,22 @@ window.ObsidianEditor = {
     document.querySelectorAll('.raycast-code-copy-btn').forEach((el) => {
       el.title = tEditor('复制代码', 'Copy code')
     })
-    editor.view.dispatch(editor.view.state.tr)
+    refreshCodeBlockLocaleLabels()
+    const tr = editor.view.state.tr
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
   },
 
   getMarkdown() {
     return docToMarkdown(editor.state.doc)
   },
 
-  focus() {
-    editor.commands.focus('end')
+  focus(position) {
+    if (position === 'end') {
+      editor.commands.focus('end')
+    } else {
+      editor.commands.focus()
+    }
   },
 
   execCommand(cmd, value) {
@@ -1003,9 +1194,18 @@ window.ObsidianEditor = {
         break
       case 'link':
         if (value) {
-          chain.extendMarkRange('link').setLink({ href: String(value) }).run()
+          const href = String(value)
+          if (editor.state.selection.empty && !editor.isActive('link')) {
+            const linkMark = editor.schema.marks.link.create({ href })
+            const textNode = editor.schema.text(href, [linkMark])
+            const tr = editor.state.tr.replaceSelectionWith(textNode, false)
+            editor.view.dispatch(tr)
+            editor.commands.focus()
+          } else {
+            chain.extendMarkRange('link').setLink({ href }).run()
+          }
         } else {
-          chain.unsetLink().run()
+          chain.extendMarkRange('link').unsetLink().run()
         }
         break
       case 'image':

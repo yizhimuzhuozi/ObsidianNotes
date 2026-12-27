@@ -18,6 +18,7 @@ private enum ActiveOverlay: Equatable {
     case calendar
     case commands
     case notes
+    case update
     case heading
     case textStyle
     case list
@@ -161,6 +162,10 @@ private struct AutoFocusSearchField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            // 中文等输入法拼写组合态时交还给 IME，避免按回车上屏英文误触发提交
+            if textView.hasMarkedText() {
+                return false
+            }
             if commandSelector == #selector(NSResponder.moveUp(_:)) {
                 parent.onMoveUp()
                 return true
@@ -315,6 +320,96 @@ extension Color {
             }
         })
     }
+
+    static var raycastGlassTopHighlight: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.22)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.75)
+            }
+        })
+    }
+
+    static var raycastGlassMidHighlight: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.10)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.32)
+            }
+        })
+    }
+
+    static var raycastGlassBottomHighlight: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.05)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.18)
+            }
+        })
+    }
+
+    static var calendarSelectedCellFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.14)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.82)
+            }
+        })
+    }
+
+    static var calendarAddedBadgeFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.15, green: 0.25, blue: 0.42, alpha: 0.96)
+            } else {
+                return NSColor(calibratedRed: 0.91, green: 0.95, blue: 1.0, alpha: 1.0)
+            }
+        })
+    }
+
+    static var calendarAddedBadgeText: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.56, green: 0.78, blue: 1.0, alpha: 1.0)
+            } else {
+                return NSColor(calibratedRed: 0.12, green: 0.46, blue: 0.90, alpha: 1.0)
+            }
+        })
+    }
+
+    static var calendarDoneBadgeFill: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.13, green: 0.31, blue: 0.22, alpha: 0.96)
+            } else {
+                return NSColor(calibratedRed: 0.90, green: 0.98, blue: 0.93, alpha: 1.0)
+            }
+        })
+    }
+
+    static var calendarDoneBadgeText: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.48, green: 0.90, blue: 0.66, alpha: 1.0)
+            } else {
+                return NSColor(calibratedRed: 0.10, green: 0.58, blue: 0.34, alpha: 1.0)
+            }
+        })
+    }
+
+    static var calendarBadgeBorder: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.18)
+            } else {
+                return NSColor(calibratedWhite: 1.0, alpha: 0.92)
+            }
+        })
+    }
 }
 
 /// 顶部通透磨砂玻璃胶囊
@@ -365,9 +460,9 @@ private struct FloatingGlassCard<Content: View>: View {
                     .strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.75),
-                                Color.white.opacity(0.32),
-                                Color.white.opacity(0.18)
+                                Color.raycastGlassTopHighlight,
+                                Color.raycastGlassMidHighlight,
+                                Color.raycastGlassBottomHighlight
                             ],
                             startPoint: .top,
                             endPoint: .bottom
@@ -626,6 +721,9 @@ struct NoteView: View {
             } else {
                 VStack(spacing: 0) {
                     topBar
+                    if syncManager.saveFailed && session.currentNote != nil {
+                        saveErrorBanner
+                    }
                     mainContent
                 }
 
@@ -724,6 +822,8 @@ struct NoteView: View {
         }
 
         session.onWindowShortcut = { shortcut in
+            // 引导页展示期间屏蔽编辑/面板快捷键，避免在后台误创建文件或切换隐藏浮层
+            guard storeRef.hasCompletedOnboarding else { return false }
             switch shortcut {
             case .toggleCommandPalette:
                 uiRef.toggle(.commands)
@@ -796,6 +896,11 @@ struct NoteView: View {
         }
 
         let onboardingRef = onboardingState
+        session.onShowUpdatePanel = {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                uiRef.activeOverlay = .update
+            }
+        }
         session.onDebugOverlay = { name in
             switch name {
             case "onboarding_1":
@@ -808,6 +913,7 @@ struct NoteView: View {
             case "heading": uiRef.activeOverlay = .heading
             case "commands": uiRef.activeOverlay = .commands
             case "notes": uiRef.activeOverlay = .notes
+            case "update": uiRef.activeOverlay = .update
             default: uiRef.activeOverlay = .none
             }
         }
@@ -815,7 +921,7 @@ struct NoteView: View {
 
     private var overlayAnchor: UnitPoint {
         switch ui.activeOverlay {
-        case .calendar: return .top
+        case .calendar, .update: return .top
         case .commands, .notes: return .topTrailing
         case .heading, .textStyle: return .bottomLeading
         case .list: return .bottomTrailing
@@ -844,6 +950,13 @@ struct NoteView: View {
                     ui.dismissOverlay()
                 } onOpenNotesList: {
                     ui.toggle(.notes)
+                } onCheckUpdates: {
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                        ui.activeOverlay = .update
+                    }
+                    if UpdateManager.shared.availableRelease == nil {
+                        UpdateManager.shared.checkForUpdates(userInitiated: true)
+                    }
                 }
                 .padding(.top, 108)
                 .padding(.horizontal, 28)
@@ -860,6 +973,16 @@ struct NoteView: View {
                 Spacer()
             }
 
+        case .update:
+            VStack {
+                UpdateOverlayPanel(updater: UpdateManager.shared) {
+                    ui.dismissOverlay()
+                }
+                .padding(.top, 64)
+                .padding(.horizontal, 22)
+                Spacer()
+            }
+
         case .heading:
             VStack {
                 Spacer()
@@ -870,7 +993,7 @@ struct NoteView: View {
                                 iconText: "H",
                                 title: L10n.t("一级标题", "Heading 1"),
                                 keys: ["⌥", "⌘", "1"],
-                                isSelected: editorController.selectionState.h1 || !editorController.selectionState.hasHeading
+                                isSelected: editorController.selectionState.h1
                             ) {
                                 editorController.execCommand("heading", value: 1)
                                 ui.dismissOverlay()
@@ -1074,7 +1197,7 @@ struct NoteView: View {
                         ui.dismissOverlay()
                         if let created = store.createTodayDatedNote() {
                             session.selectNote(created)
-                            session.editorController.focus()
+                            session.editorController.focus(toEnd: true)
                         }
                     }
                 }
@@ -1087,6 +1210,38 @@ struct NoteView: View {
             }
         }
         .frame(height: 54)
+    }
+
+    // MARK: 文件保存失败提示横幅
+
+    private var saveErrorBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color(red: 0.90, green: 0.32, blue: 0.24))
+            Text(L10n.t("保存失败：文件可能为只读或无写入权限", "Save failed: file may be read-only or unavailable"))
+                .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                syncManager.retrySave()
+            } label: {
+                Text(L10n.t("重试", "Retry"))
+                    .font(.custom("PingFang SC", size: 11.5).weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color(red: 0.94, green: 0.32, blue: 0.24).opacity(0.11))
+        .overlay(alignment: .bottom) {
+            Divider().opacity(0.35)
+        }
     }
 
     // MARK: 主编辑区 / 空状态
@@ -1233,7 +1388,7 @@ struct NoteView: View {
                             .font(.system(size: 14.5, weight: .medium))
                     } action: {
                         ui.dismissOverlay()
-                        ui.linkInputText = ""
+                        ui.linkInputText = editorController.selectionState.linkHref
                         ui.showLinkPrompt = true
                     }
 
@@ -1322,7 +1477,11 @@ struct NoteView: View {
                     Button {
                         ui.showCharCount.toggle()
                     } label: {
-                        Text(ui.showCharCount ? "\(editorController.charCount) characters" : "\(editorController.wordCount) words")
+                        Text(
+                            ui.showCharCount
+                                ? L10n.t("\(editorController.charCount) 字符", "\(editorController.charCount) characters")
+                                : L10n.t("\(editorController.wordCount) 字", "\(editorController.wordCount) words")
+                        )
                             .font(.custom("PingFang SC", size: 12.5).weight(.medium))
                             .foregroundStyle(Color.raycastTitle.opacity(ui.isStatsHovered ? 0.92 : 0.66))
                             .padding(.horizontal, 10)
@@ -1651,8 +1810,10 @@ private struct CommandActionItem: Identifiable {
 private struct CommandPalettePanel: View {
     @ObservedObject var session: NoteWindowSession
     @ObservedObject var store: PinnedNotesStore
+    @ObservedObject private var updater = UpdateManager.shared
     let onDismiss: () -> Void
     let onOpenNotesList: () -> Void
+    let onCheckUpdates: () -> Void
 
     @StateObject private var query = LocalState("")
     @StateObject private var selectedIndex = LocalState(0)
@@ -1671,7 +1832,7 @@ private struct CommandPalettePanel: View {
                 onDismiss()
                 if let created = store.createTodayDatedNote() {
                     session.selectNote(created)
-                    session.editorController.focus()
+                    session.editorController.focus(toEnd: true)
                 }
             },
             CommandActionItem(
@@ -1826,6 +1987,26 @@ private struct CommandPalettePanel: View {
                 if let idx = all.firstIndex(of: store.language) {
                     store.language = all[(idx + 1) % all.count]
                 }
+            }
+        )
+
+        let updateItemTitle: String = {
+            if let rel = updater.availableRelease {
+                return L10n.t("发现新版本 v\(rel.version)（当前 v\(updater.currentVersion)）", "Update Available v\(rel.version) (v\(updater.currentVersion))")
+            }
+            return L10n.t("检查更新（当前 v\(updater.currentVersion)）", "Check for Updates (v\(updater.currentVersion))")
+        }()
+
+        list.append(
+            CommandActionItem(
+                id: "check-updates",
+                icon: updater.availableRelease != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath",
+                title: updateItemTitle,
+                keywords: "update upgrade version release 更新 升级 版本 检查",
+                keys: [],
+                group: 3
+            ) {
+                onCheckUpdates()
             }
         )
 
@@ -2045,6 +2226,7 @@ private struct PinnedNotesPanel: View {
     @StateObject private var search = LocalState("")
     @StateObject private var selectedIndex = LocalState(0)
     @StateObject private var folderNotesState = LocalState<[FolderNoteItem]>([])
+    @StateObject private var pinnedMetaCache = LocalState<[UUID: (charCount: Int, relativeTime: String)]>([:])
 
     private var pinnedNotes: [PinnedNote] {
         let q = search.value.trimmingCharacters(in: .whitespaces)
@@ -2090,6 +2272,14 @@ private struct PinnedNotesPanel: View {
     private func reloadFolderNotes() {
         let pinnedPaths = Set(store.notes.map { $0.fileURL.standardizedFileURL.path })
         folderNotesState.value = store.scanDirectoryNotes(excludingPaths: pinnedPaths)
+    }
+
+    private func reloadPinnedMetaCache() {
+        var next: [UUID: (charCount: Int, relativeTime: String)] = [:]
+        for note in store.notes {
+            next[note.id] = note.loadMetaInfo()
+        }
+        pinnedMetaCache.value = next
     }
 
     private func openEntry(_ entry: BrowseNoteEntry) {
@@ -2177,6 +2367,7 @@ private struct PinnedNotesPanel: View {
                                 ForEach(Array(pinnedNotes.enumerated()), id: \.element.id) { idx, note in
                                     PinnedNoteRow(
                                         note: note,
+                                        meta: pinnedMetaCache.value[note.id],
                                         isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
                                         isHighlighted: idx == selectedIndex.value,
                                         onHover: { selectedIndex.value = idx },
@@ -2218,6 +2409,7 @@ private struct PinnedNotesPanel: View {
                                     let globalIdx = pCount + offset
                                     PinnedNoteRow(
                                         note: note,
+                                        meta: pinnedMetaCache.value[note.id],
                                         isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
                                         isHighlighted: globalIdx == selectedIndex.value,
                                         onHover: { selectedIndex.value = globalIdx },
@@ -2316,7 +2508,7 @@ private struct PinnedNotesPanel: View {
                         onDismiss()
                         if let created = store.createTodayDatedNote() {
                             session.selectNote(created)
-                            session.editorController.focus()
+                            session.editorController.focus(toEnd: true)
                         }
                     } label: {
                         Label(L10n.t("新建日期笔记", "New Daily Note"), systemImage: "square.and.pencil")
@@ -2331,6 +2523,11 @@ private struct PinnedNotesPanel: View {
             .frame(maxWidth: 336)
         }
         .onAppear {
+            reloadPinnedMetaCache()
+            reloadFolderNotes()
+        }
+        .onChange(of: store.notes) { _, _ in
+            reloadPinnedMetaCache()
             reloadFolderNotes()
         }
         .onChange(of: store.newNoteDirectoryPath) { _, _ in
@@ -2430,6 +2627,7 @@ private struct FolderNoteRow: View {
 
 private struct PinnedNoteRow: View {
     let note: PinnedNote
+    let meta: (charCount: Int, relativeTime: String)?
     let isCurrent: Bool
     let isHighlighted: Bool
     let onHover: () -> Void
@@ -2443,7 +2641,7 @@ private struct PinnedNoteRow: View {
     @StateObject private var hover = LocalState(false)
 
     var body: some View {
-        let meta = note.loadMetaInfo()
+        let info = meta ?? (charCount: 0, relativeTime: L10n.t("刚刚", "Just now"))
 
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
@@ -2461,14 +2659,14 @@ private struct PinnedNoteRow: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     } else {
-                        Text(L10n.t("打开时间: \(meta.relativeTime)", "Updated: \(meta.relativeTime)"))
+                        Text(L10n.t("更新于: \(info.relativeTime)", "Updated: \(info.relativeTime)"))
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
                     Text("•")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary.opacity(0.7))
-                    Text("\(meta.charCount) characters")
+                    Text(L10n.t("\(info.charCount) 字符", "\(info.charCount) characters"))
                         .font(.custom("PingFang SC", size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -2594,10 +2792,14 @@ private struct CalendarTaskPanel: View {
 
     private var monthHeaderParts: (month: String, year: String) {
         let mFmt = DateFormatter()
-        mFmt.locale = Locale(identifier: "en_US_POSIX")
-        mFmt.dateFormat = "MMMM"
+        if L10n.isChinese {
+            mFmt.dateFormat = "M月"
+        } else {
+            mFmt.locale = Locale(identifier: "en_US_POSIX")
+            mFmt.dateFormat = "MMMM"
+        }
         let yFmt = DateFormatter()
-        yFmt.dateFormat = "yyyy"
+        yFmt.dateFormat = L10n.isChinese ? "yyyy年" : "yyyy"
         return (mFmt.string(from: state.displayMonth), yFmt.string(from: state.displayMonth))
     }
 
@@ -2676,13 +2878,22 @@ private struct CalendarTaskPanel: View {
                     Button {
                         state.jumpToToday()
                     } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            Text(monthHeaderParts.month)
-                                .font(.custom("PingFang SC", size: 17).weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text(monthHeaderParts.year)
-                                .font(.custom("PingFang SC", size: 14).weight(.regular))
-                                .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            if L10n.isChinese {
+                                Text(monthHeaderParts.year)
+                                    .font(.custom("PingFang SC", size: 14).weight(.regular))
+                                    .foregroundStyle(.secondary)
+                                Text(monthHeaderParts.month)
+                                    .font(.custom("PingFang SC", size: 17).weight(.semibold))
+                                    .foregroundStyle(.primary)
+                            } else {
+                                Text(monthHeaderParts.month)
+                                    .font(.custom("PingFang SC", size: 17).weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(monthHeaderParts.year)
+                                    .font(.custom("PingFang SC", size: 14).weight(.regular))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .buttonStyle(.plain)
@@ -2817,9 +3028,12 @@ private struct CalendarTaskPanel: View {
     }
 
     private func openSourceNote(_ url: URL) {
-        let added = store.addFiles(urls: [url])
-        if let target = added.first {
-            session.selectNote(target)
+        let stdPath = url.standardizedFileURL.path
+        if let existing = store.notes.first(where: { $0.fileURL.standardizedFileURL.path == stdPath }) {
+            session.selectNote(existing)
+        } else {
+            let transient = PinnedNote(url: url.standardizedFileURL, isPinnedTop: false)
+            session.selectNote(transient)
         }
         onDismiss()
     }
@@ -2921,8 +3135,8 @@ private struct CalendarDayCell: View {
                 if isSelected && addedTotal > 0 {
                     DayCornerBadge(
                         count: addedTotal,
-                        textColor: Color(red: 0.12, green: 0.46, blue: 0.90),
-                        fillColor: Color(red: 0.91, green: 0.95, blue: 1.0)
+                        textColor: Color.calendarAddedBadgeText,
+                        fillColor: Color.calendarAddedBadgeFill
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .offset(x: -4, y: -5)
@@ -2933,8 +3147,8 @@ private struct CalendarDayCell: View {
                 if isSelected && summary.completed.count > 0 {
                     DayCornerBadge(
                         count: summary.completed.count,
-                        textColor: Color(red: 0.10, green: 0.58, blue: 0.34),
-                        fillColor: Color(red: 0.90, green: 0.98, blue: 0.93)
+                        textColor: Color.calendarDoneBadgeText,
+                        fillColor: Color.calendarDoneBadgeFill
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                     .offset(x: 4, y: -5)
@@ -2950,7 +3164,7 @@ private struct CalendarDayCell: View {
 
     private var cellBackground: Color {
         if isSelected {
-            return Color.white.opacity(0.82)
+            return Color.calendarSelectedCellFill
         }
         if isToday {
             return Color.primary.opacity(0.055)
@@ -2979,7 +3193,7 @@ private struct DayCornerBadge: View {
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.white.opacity(0.92), lineWidth: 1.0)
+                    .strokeBorder(Color.calendarBadgeBorder, lineWidth: 1.0)
             )
             .shadow(color: Color.black.opacity(0.09), radius: 2, x: 0, y: 1)
     }
@@ -3062,56 +3276,101 @@ private final class HotkeyMonitorBox: ObservableObject {
 struct HotkeyRecorderButton: View {
     @Binding var config: HotkeyConfig
     @Binding var isRecording: Bool
+    @ObservedObject private var store = PinnedNotesStore.shared
     @StateObject private var monitorBox = HotkeyMonitorBox()
+    @StateObject private var invalidHint = LocalState(false)
 
     var body: some View {
-        Button {
-            if isRecording {
-                stopRecording()
-            } else {
-                startRecording()
+        HStack(spacing: 6) {
+            if !isRecording && store.hotkeyRegistrationFailed {
+                Text(L10n.t("已被占用", "Conflict"))
+                    .font(.custom("PingFang SC", size: 10.5).weight(.medium))
+                    .foregroundStyle(Color(red: 0.90, green: 0.32, blue: 0.24))
+            } else if isRecording && invalidHint.value {
+                Text(L10n.t("需含 ⌘/⌥/⌃", "Use ⌘/⌥/⌃"))
+                    .font(.custom("PingFang SC", size: 10.5).weight(.medium))
+                    .foregroundStyle(Color(red: 0.90, green: 0.50, blue: 0.12))
             }
-        } label: {
-            Text(isRecording ? L10n.t("请按组合键…", "Press shortcut…") : config.displayString)
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isRecording ? Color.accentColor.opacity(0.16) : Color.raycastKeycapFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(isRecording ? Color.accentColor : Color.raycastKeycapBorder, lineWidth: 0.8)
-                )
+
+            Button {
+                if isRecording {
+                    cancelRecording()
+                } else {
+                    startRecording()
+                }
+            } label: {
+                Text(isRecording ? L10n.t("请按组合键…", "Press shortcut…") : config.displayString)
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(
+                                isRecording
+                                    ? Color.accentColor.opacity(0.16)
+                                    : (store.hotkeyRegistrationFailed ? Color(red: 0.90, green: 0.32, blue: 0.24).opacity(0.12) : Color.raycastKeycapFill)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                isRecording
+                                    ? Color.accentColor
+                                    : (store.hotkeyRegistrationFailed ? Color(red: 0.90, green: 0.32, blue: 0.24).opacity(0.75) : Color.raycastKeycapBorder),
+                                lineWidth: 0.8
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
-        .onDisappear { stopRecording() }
+        .onDisappear { cancelRecording() }
     }
 
     private func startRecording() {
         isRecording = true
+        invalidHint.value = false
+        // 临时挂起当前全局热键，防止用户按下原快捷键时直接隐藏窗口
+        HotkeyManager.shared.suspend()
         monitorBox.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == UInt16(kVK_Escape) {
-                stopRecording()
+                cancelRecording()
                 return nil
             }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let hasPrimaryModifier = flags.contains(.command) || flags.contains(.option) || flags.contains(.control)
+            guard hasPrimaryModifier else {
+                // 禁止单 Shift + 字母导致全系统无法输入大写字母
+                invalidHint.value = true
+                return nil
+            }
             var carbonMods: UInt32 = 0
             if flags.contains(.command) { carbonMods |= UInt32(cmdKey) }
             if flags.contains(.option) { carbonMods |= UInt32(optionKey) }
             if flags.contains(.control) { carbonMods |= UInt32(controlKey) }
             if flags.contains(.shift) { carbonMods |= UInt32(shiftKey) }
 
-            guard carbonMods != 0 else { return nil }
-            config = HotkeyConfig(keyCode: UInt32(event.keyCode), modifiers: carbonMods)
-            stopRecording()
+            let nextConfig = HotkeyConfig(keyCode: UInt32(event.keyCode), modifiers: carbonMods)
+            stopMonitorOnly()
+            if nextConfig == config {
+                store.hotkeyRegistrationFailed = !HotkeyManager.shared.resume()
+            } else {
+                config = nextConfig
+            }
             return nil
         }
     }
 
-    private func stopRecording() {
+    private func cancelRecording() {
+        let wasRecording = isRecording
+        stopMonitorOnly()
+        if wasRecording {
+            store.hotkeyRegistrationFailed = !HotkeyManager.shared.resume()
+        }
+    }
+
+    private func stopMonitorOnly() {
         isRecording = false
+        invalidHint.value = false
         if let monitor = monitorBox.monitor {
             NSEvent.removeMonitor(monitor)
             monitorBox.monitor = nil
@@ -3163,5 +3422,519 @@ private struct LinkInsertSheet: View {
         } else {
             onConfirm("https://\(trimmed)")
         }
+    }
+}
+
+// MARK: - 高透磨砂「软件自动更新」卡片（完整中文更新说明 + 一键下载安装）
+
+private struct UpdateOverlayPanel: View {
+    @ObservedObject var updater: UpdateManager
+    let onDismiss: () -> Void
+
+    var body: some View {
+        FloatingGlassCard(cornerRadius: 22) {
+            VStack(alignment: .leading, spacing: 0) {
+                // 顶部标题栏
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: headerSymbol)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(headerIconColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(headerTitle)
+                            .font(.custom("PingFang SC", size: 14.5).weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if let subtitle = headerSubtitle {
+                            Text(subtitle)
+                                .font(.custom("PingFang SC", size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        if case .available = updater.phase {
+                            updater.remindLater()
+                        }
+                        onDismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.primary.opacity(0.06)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.t("关闭", "Close"))
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 12)
+
+                Divider().opacity(0.42)
+
+                contentBody
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+
+                Divider().opacity(0.42)
+
+                // 底部自动检查开关 + 版本号
+                HStack {
+                    Toggle(isOn: $updater.autoCheckEnabled) {
+                        Text(L10n.t("自动检查 GitHub 新版本", "Automatically check for updates"))
+                            .font(.custom("PingFang SC", size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Text("v\(updater.currentVersion)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+            }
+            .frame(maxWidth: 356)
+        }
+    }
+
+    private var headerSymbol: String {
+        switch updater.phase {
+        case .upToDate:
+            return "checkmark.circle.fill"
+        case .failed:
+            return "exclamationmark.triangle.fill"
+        default:
+            return "arrow.down.circle.fill"
+        }
+    }
+
+    private var headerIconColor: Color {
+        switch updater.phase {
+        case .upToDate:
+            return Color(red: 0.14, green: 0.72, blue: 0.42)
+        case .failed:
+            return Color(red: 0.90, green: 0.45, blue: 0.14)
+        default:
+            return Color.accentColor
+        }
+    }
+
+    private var headerTitle: String {
+        switch updater.phase {
+        case .checking:
+            return L10n.t("正在检查更新", "Checking for Updates")
+        case .upToDate:
+            return L10n.t("已是最新版本", "You're Up to Date")
+        case .available, .downloading, .installing:
+            return L10n.t("发现新版本", "Update Available")
+        case .failed:
+            return L10n.t("检查更新遇到问题", "Update Check Failed")
+        case .idle:
+            return L10n.t("软件更新", "Software Update")
+        }
+    }
+
+    private var headerSubtitle: String? {
+        if let release = updater.phase.release ?? updater.availableRelease {
+            var parts: [String] = []
+            if let date = release.formattedPublishedDate {
+                parts.append(date)
+            }
+            if let size = release.formattedFileSize {
+                parts.append(size)
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
+        switch updater.phase {
+        case .idle, .checking:
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.t("正在从 GitHub 获取最新版本信息…", "Fetching latest release from GitHub…"))
+                    .font(.custom("PingFang SC", size: 13))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 12)
+
+        case .upToDate:
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.t(
+                    "当前安装的 Obsidian Notes v\(updater.currentVersion) 已经是 GitHub 上的最新版本。",
+                    "Obsidian Notes v\(updater.currentVersion) is currently the latest version available."
+                ))
+                .font(.custom("PingFang SC", size: 13))
+                .foregroundStyle(.primary.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        updater.openReleasePage()
+                    } label: {
+                        Text(L10n.t("查看发布历史", "View Releases"))
+                            .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                            .foregroundStyle(.primary.opacity(0.82))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Text(L10n.t("知道了", "Done"))
+                            .font(.custom("PingFang SC", size: 12.5).weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 12) {
+                Text(message)
+                    .font(.custom("PingFang SC", size: 13))
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        updater.openReleasePage()
+                    } label: {
+                        Text(L10n.t("前往 GitHub", "Open GitHub"))
+                            .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                            .foregroundStyle(.primary.opacity(0.82))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        updater.checkForUpdates(userInitiated: true)
+                    } label: {
+                        Text(L10n.t("重试", "Retry"))
+                            .font(.custom("PingFang SC", size: 12.5).weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+        case .available(let release):
+            releaseDetailsView(release: release, progressInfo: nil, installStatus: nil)
+
+        case .downloading(let release, let progress, let received, let total):
+            releaseDetailsView(release: release, progressInfo: (progress, received, total), installStatus: nil)
+
+        case .installing(let release, let statusText):
+            releaseDetailsView(release: release, progressInfo: nil, installStatus: statusText)
+        }
+    }
+
+    @ViewBuilder
+    private func releaseDetailsView(
+        release: AppReleaseInfo,
+        progressInfo: (progress: Double, received: Int64, total: Int64)?,
+        installStatus: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            // 版本对比胶囊：当前 v0.6.5 → 最新 v0.7.0
+            HStack(spacing: 7) {
+                Text("v\(updater.currentVersion)")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Text("v\(release.version)")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.13)))
+
+                Spacer()
+            }
+
+            // 完整中文更新日志区（支持 Markdown 标题/列表/加粗/代码，可滚动）
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.t("更新内容", "What's New"))
+                    .font(.custom("PingFang SC", size: 12).weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    UpdateReleaseNotesView(markdown: release.localizedNotes)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(11)
+                }
+                .frame(maxHeight: 224)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.primary.opacity(0.045))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.7)
+                )
+            }
+
+            // 下载进度或安装状态
+            if let info = progressInfo {
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: info.progress)
+                        .progressViewStyle(.linear)
+                        .tint(Color.accentColor)
+
+                    HStack {
+                        let pct = Int(round(info.progress * 100))
+                        Text(L10n.t("正在下载更新包… \(pct)%", "Downloading update… \(pct)%"))
+                            .font(.custom("PingFang SC", size: 11.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if info.total > 0 {
+                            let recvMB = Double(info.received) / (1024.0 * 1024.0)
+                            let totMB = Double(info.total) / (1024.0 * 1024.0)
+                            Text(String(format: "%.1f / %.1f MB", recvMB, totMB))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            } else if let status = installStatus {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(status)
+                        .font(.custom("PingFang SC", size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
+            }
+
+            // 底部按钮组
+            if progressInfo != nil {
+                HStack {
+                    Button {
+                        updater.openReleasePage()
+                    } label: {
+                        Text(L10n.t("查看 GitHub", "View GitHub"))
+                            .font(.custom("PingFang SC", size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        updater.cancelDownloadIfNeeded()
+                    } label: {
+                        Text(L10n.t("取消下载", "Cancel"))
+                            .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                            .foregroundStyle(.primary.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if installStatus == nil {
+                VStack(spacing: 8) {
+                    Button {
+                        updater.startDownloadAndInstall()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: release.dmgDownloadURL != nil ? "arrow.down.circle.fill" : "safari")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(
+                                release.dmgDownloadURL != nil
+                                    ? L10n.t("立即更新并重启", "Update & Restart")
+                                    : L10n.t("前往 GitHub 下载新版", "Download on GitHub")
+                            )
+                            .font(.custom("PingFang SC", size: 13).weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 34)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.accentColor))
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack(spacing: 0) {
+                        Button {
+                            updater.openReleasePage()
+                        } label: {
+                            Text(L10n.t("查看 GitHub", "GitHub"))
+                                .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button {
+                            updater.skipCurrentAvailableVersion()
+                            onDismiss()
+                        } label: {
+                            Text(L10n.t("跳过此版本", "Skip Version"))
+                                .font(.custom("PingFang SC", size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary.opacity(0.5))
+                            .padding(.horizontal, 8)
+
+                        Button {
+                            updater.remindLater()
+                            onDismiss()
+                        } label: {
+                            Text(L10n.t("稍后提醒", "Remind Later"))
+                                .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                                .foregroundStyle(.primary.opacity(0.78))
+                                .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
+        }
+    }
+}
+
+/// 轻量中文 Markdown 更新日志渲染器（支持标题、列表、加粗、行内代码、分割线）
+private struct UpdateReleaseNotesView: View {
+    let markdown: String
+
+    private enum Block: Identifiable {
+        case heading(id: Int, level: Int, text: String)
+        case bullet(id: Int, text: String)
+        case divider(id: Int)
+        case paragraph(id: Int, text: String)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _, _), .bullet(let id, _), .divider(let id), .paragraph(let id, _):
+                return id
+            }
+        }
+    }
+
+    private var blocks: [Block] {
+        let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return [
+                .paragraph(
+                    id: 0,
+                    text: L10n.t("本次版本包含功能优化与体验改进，详细记录可点击下方「查看 GitHub」。", "This release includes improvements and bug fixes. See GitHub for full details.")
+                )
+            ]
+        }
+
+        let lines = trimmed.components(separatedBy: .newlines)
+        var result: [Block] = []
+        for (idx, rawLine) in lines.enumerated() {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line == "---" || line == "***" {
+                result.append(.divider(id: idx))
+            } else if line.hasPrefix("### ") {
+                result.append(.heading(id: idx, level: 3, text: String(line.dropFirst(4))))
+            } else if line.hasPrefix("## ") {
+                result.append(.heading(id: idx, level: 2, text: String(line.dropFirst(3))))
+            } else if line.hasPrefix("# ") {
+                result.append(.heading(id: idx, level: 1, text: String(line.dropFirst(2))))
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ") {
+                result.append(.bullet(id: idx, text: String(line.dropFirst(2))))
+            } else {
+                result.append(.paragraph(id: idx, text: line))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let level, let text):
+                    Text(inlineMarkdown(text))
+                        .font(.custom("PingFang SC", size: level <= 2 ? 13.5 : 12.5).weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.top, 3)
+
+                case .bullet(_, let text):
+                    HStack(alignment: .top, spacing: 7) {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.85))
+                            .frame(width: 4.5, height: 4.5)
+                            .padding(.top, 6)
+                        Text(inlineMarkdown(text))
+                            .font(.custom("PingFang SC", size: 12.5))
+                            .foregroundStyle(.primary.opacity(0.88))
+                            .lineSpacing(2.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                case .divider:
+                    Divider().opacity(0.35).padding(.vertical, 2)
+
+                case .paragraph(_, let text):
+                    Text(inlineMarkdown(text))
+                        .font(.custom("PingFang SC", size: 12.5))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .lineSpacing(2.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func inlineMarkdown(_ text: String) -> AttributedString {
+        if let parsed = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return parsed
+        }
+        return AttributedString(text)
     }
 }

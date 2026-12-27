@@ -143,6 +143,84 @@ function richLinksPlugin(md) {
   })
 }
 
+/**
+ * 解析 Obsidian 原生双链语法 `[[目标]]` / `[[目标|别名]]` / `[[目标#标题]]`：
+ * - 跳过图片嵌入 `![[...]]`、行内代码、普通链接内部，100% 兼容 Obsidian 原生写法
+ */
+function wikiLinksPlugin(md) {
+  md.core.ruler.after('obsidian-rich-links', 'obsidian-wiki-links', (state) => {
+    const tokens = state.tokens
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].type !== 'inline' || !Array.isArray(tokens[i].children)) continue
+      const children = tokens[i].children
+      const nextChildren = []
+      let linkDepth = 0
+
+      for (let j = 0; j < children.length; j++) {
+        const tok = children[j]
+        if (tok.type === 'link_open') {
+          linkDepth += 1
+          nextChildren.push(tok)
+          continue
+        }
+        if (tok.type === 'link_close') {
+          linkDepth = Math.max(0, linkDepth - 1)
+          nextChildren.push(tok)
+          continue
+        }
+        if (tok.type !== 'text' || linkDepth > 0 || !tok.content.includes('[[')) {
+          nextChildren.push(tok)
+          continue
+        }
+
+        const text = tok.content
+        const regex = /(!)?\[\[([^\]\n]+)\]\]/g
+        let lastIdx = 0
+        let match
+        let matchedAny = false
+
+        while ((match = regex.exec(text)) !== null) {
+          // 跳过图片语法 ![[...]]
+          if (match[1] === '!') continue
+          const rawInner = (match[2] || '').trim()
+          if (!rawInner) continue
+
+          matchedAny = true
+          if (match.index > lastIdx) {
+            const beforeTok = new state.Token('text', '', 0)
+            beforeTok.content = text.slice(lastIdx, match.index)
+            nextChildren.push(beforeTok)
+          }
+
+          const pipeIdx = rawInner.indexOf('|')
+          let target = rawInner
+          let alias = ''
+          if (pipeIdx !== -1) {
+            target = rawInner.slice(0, pipeIdx).replace(/\\$/, '').trim()
+            alias = rawInner.slice(pipeIdx + 1).trim()
+          }
+
+          const wikiTok = new state.Token('html_inline', '', 0)
+          wikiTok.content = `<span data-type="wiki-link" data-target="${escapeHtmlAttr(target)}" data-alias="${escapeHtmlAttr(alias)}"></span>`
+          nextChildren.push(wikiTok)
+
+          lastIdx = match.index + match[0].length
+        }
+
+        if (!matchedAny) {
+          nextChildren.push(tok)
+        } else if (lastIdx < text.length) {
+          const tailTok = new state.Token('text', '', 0)
+          tailTok.content = text.slice(lastIdx)
+          nextChildren.push(tailTok)
+        }
+      }
+
+      tokens[i].children = nextChildren
+    }
+  })
+}
+
 const mdParser = new MarkdownIt({
   html: false,
   breaks: true,
@@ -150,6 +228,7 @@ const mdParser = new MarkdownIt({
 })
   .use(taskListPlugin)
   .use(richLinksPlugin)
+  .use(wikiLinksPlugin)
 
 // 自定义图片渲染：支持 Obsidian 宽度语法 `![alt|280](src)` -> `<img src="..." data-width="280px">`
 const defaultImageRenderer = mdParser.renderer.rules.image
@@ -173,11 +252,19 @@ export function markdownToHtml(markdown) {
   if (!markdown || !markdown.trim()) {
     return '<p></p>'
   }
-  // 将 Obsidian Wiki 图片语法 `![[path.png]]` 或 `![[path.png|300]]` 转为标准 Markdown 图片语法供解析
-  const normalized = markdown.replace(/!\[\[([^\]|]+?)(?:\|(\d+))?\]\]/g, (_m, path, width) => {
-    const cleanPath = path.trim()
+  // 1. 将 Obsidian Wiki 图片语法 `![[path.png]]` 或 `![[path.png|300]]` 转为标准 Markdown 图片语法（自动处理路径中的空格）
+  let normalized = markdown.replace(/!\[\[([^\]|]+?)(?:\|(\d+))?\]\]/g, (_m, path, width) => {
+    const cleanPath = path.trim().replace(/ /g, '%20')
     const alt = width ? `|${width}` : ''
     return `![${alt}](${cleanPath})`
+  })
+  // 2. 兼容标准 Markdown 中包含未编码空格的本地图片路径，如 `![](Attachments/CleanShot 2026.png)`
+  normalized = normalized.replace(/!\[([^\]]*)\]\(([^)<>\n]+)\)/g, (full, alt, rawTarget) => {
+    const trimmed = rawTarget.trim()
+    if (!trimmed.includes(' ') || /^https?:\/\//i.test(trimmed) || /\s+["'][^"']*["']$/.test(trimmed)) {
+      return full
+    }
+    return `![${alt}](${trimmed.replace(/ /g, '%20')})`
   })
   return mdParser.render(normalized)
 }
@@ -199,7 +286,8 @@ function escapeLinkLabel(text) {
 
 function serializeImage(node) {
   const rawAlt = (node.attrs.alt || '').replace(/\|\d+$/, '')
-  const src = node.attrs.src || ''
+  const rawSrc = node.attrs.src || ''
+  const src = rawSrc.includes(' ') ? rawSrc.replace(/ /g, '%20') : rawSrc
   const widthMatch = String(node.attrs.width || '').match(/^(\d+)/)
   const altWithWidth = widthMatch ? `${rawAlt}|${widthMatch[1]}` : rawAlt
   return `![${altWithWidth}](${src})`
@@ -253,6 +341,12 @@ function serializeInline(node) {
       const url = child.attrs.url || ''
       const label = escapeLinkLabel(child.attrs.title || url)
       out += `[${label}](${url} "mention")`
+    } else if (child.type.name === 'wikiLink') {
+      const target = (child.attrs.target || '').trim()
+      const alias = (child.attrs.alias || '').trim()
+      if (target) {
+        out += alias ? `[[${target}|${alias}]]` : `[[${target}]]`
+      }
     }
   })
   return out
@@ -291,6 +385,9 @@ function serializeBlock(node, indent) {
     }
     case 'image': {
       return serializeImage(node)
+    }
+    case 'table': {
+      return serializeTable(node)
     }
     case 'taskList': {
       const lines = []
@@ -363,4 +460,63 @@ function serializeListItem(item, indent, marker) {
     parts.push(`${pad}${marker}`.trimEnd())
   }
   return parts.join('\n')
+}
+
+function serializeTable(tableNode) {
+  const rows = []
+  const aligns = []
+  let maxCols = 0
+
+  tableNode.forEach((rowNode) => {
+    if (rowNode.type.name !== 'tableRow') return
+    const cells = []
+    let colIdx = 0
+    rowNode.forEach((cellNode) => {
+      const content = serializeInline(cellNode)
+        .replace(/\|/g, '\\|')
+        .replace(/\n/g, '<br>')
+        .trim()
+      cells.push(content)
+      if (!aligns[colIdx] && cellNode.attrs?.align) {
+        aligns[colIdx] = cellNode.attrs.align
+      }
+      colIdx += 1
+    })
+    if (cells.length > maxCols) maxCols = cells.length
+    rows.push(cells)
+  })
+
+  if (rows.length === 0 || maxCols === 0) return ''
+
+  const formatRow = (cells) => {
+    const padded = []
+    for (let i = 0; i < maxCols; i++) {
+      padded.push(cells[i] || '')
+    }
+    return `| ${padded.join(' | ')} |`
+  }
+
+  const sepCells = []
+  for (let i = 0; i < maxCols; i++) {
+    switch (aligns[i]) {
+      case 'left':
+        sepCells.push(':---')
+        break
+      case 'center':
+        sepCells.push(':---:')
+        break
+      case 'right':
+        sepCells.push('---:')
+        break
+      default:
+        sepCells.push('---')
+        break
+    }
+  }
+
+  const out = [formatRow(rows[0]), `| ${sepCells.join(' | ')} |`]
+  for (let i = 1; i < rows.length; i++) {
+    out.push(formatRow(rows[i]))
+  }
+  return out.join('\n')
 }

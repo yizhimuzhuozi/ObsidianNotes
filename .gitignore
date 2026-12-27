@@ -14,6 +14,9 @@ DerivedData/
 *.app/
 Release/
 
+# Local private agent context (never push to public GitHub)
+.local-context/
+
 # Frontend dependencies
 editor/node_modules/
 editor/dist/

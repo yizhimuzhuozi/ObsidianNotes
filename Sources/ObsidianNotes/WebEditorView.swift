@@ -22,6 +22,7 @@ final class WebEditorController: ObservableObject {
 
     var onContentChanged: ((String) -> Void)?
     var onOpenLink: ((URL) -> Void)?
+    var onOpenWikiLink: ((String, Bool) -> Void)?
     var onToggleCommandPalette: (() -> Void)?
     var onQuickLookImage: ((String) -> Void)?
     var onCopyText: ((String) -> Void)?
@@ -78,9 +79,13 @@ final class WebEditorController: ObservableObject {
         }
     }
 
-    func focus() {
+    func focus(toEnd: Bool = false) {
         guard isReady else { return }
-        webView?.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.focus()", completionHandler: nil)
+        if toEnd {
+            webView?.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.focus('end')", completionHandler: nil)
+        } else {
+            webView?.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.focus()", completionHandler: nil)
+        }
     }
 
     fileprivate func handleReady() {
@@ -376,6 +381,11 @@ struct WebEditorView: NSViewRepresentable {
                                   let url = URL(string: encoded) {
                             self.controller.onOpenLink?(url)
                         }
+                    }
+                case "openWikiLink":
+                    if let target = body["target"] as? String, !target.isEmpty {
+                        let forceObsidian = body["forceObsidian"] as? Bool ?? false
+                        self.controller.onOpenWikiLink?(target, forceObsidian)
                     }
                 case "toggleCommandPalette":
                     self.controller.onToggleCommandPalette?()

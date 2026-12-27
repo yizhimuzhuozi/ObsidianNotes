@@ -27,11 +27,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupPrimaryWindow()
 
         // 注册全局快捷键（默认 ⌥ + N）
-        HotkeyManager.shared.register(config: store.hotkeyConfig) { [weak self] in
+        store.hotkeyRegistrationFailed = !HotkeyManager.shared.register(config: store.hotkeyConfig) { [weak self] in
             self?.toggleWindows()
         }
         store.onHotkeyChanged = { [weak self] newConfig in
-            HotkeyManager.shared.register(config: newConfig) { [weak self] in
+            PinnedNotesStore.shared.hotkeyRegistrationFailed = !HotkeyManager.shared.register(config: newConfig) { [weak self] in
                 self?.toggleWindows()
             }
         }
@@ -47,6 +47,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 启动后首次弹出主浮窗
         primaryWindowController?.showAndFocus()
+
+        // 绑定自动更新弹窗回调并启动后台静默检查（每 24 小时检查一次 GitHub Releases）
+        UpdateManager.shared.onPromptUpdateUI = { [weak self] in
+            guard let self, let primary = self.primaryWindowController else { return }
+            guard PinnedNotesStore.shared.hasCompletedOnboarding else { return }
+            primary.session.onShowUpdatePanel?()
+            if !primary.isEffectivelyVisible {
+                primary.showAndFocus()
+            }
+        }
+        UpdateManager.shared.startBackgroundChecks()
 
         // 调试截屏模式：--snapshot <目录> [--preview-file <md路径>]
         if let idx = CommandLine.arguments.firstIndex(of: "--snapshot"),
@@ -67,6 +78,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runDebugSnapshots(in dir: URL) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard let ctrl = primaryWindowController else { return }
+
+        // 若带 --debug-update，拍摄中文更新弹窗截图
+        if CommandLine.arguments.contains("--debug-update") {
+            UpdateManager.shared.loadDemoUpdateForPreview()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                ctrl.session.onShowUpdatePanel?()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("update_card.png")) {
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
+            return
+        }
 
         // 若带 --onboarding，拍摄引导流程三步截图
         if CommandLine.arguments.contains("--onboarding") {
@@ -177,6 +202,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                let matched = store.notes.first(where: { $0.id == lastID }) {
                 return matched
             }
+            if let lastPath = store.lastSelectedNotePath,
+               !lastPath.isEmpty,
+               FileManager.default.fileExists(atPath: lastPath) {
+                let url = URL(fileURLWithPath: lastPath).standardizedFileURL
+                let ext = url.pathExtension.lowercased()
+                if ext == "md" || ext == "markdown" {
+                    if let matched = store.notes.first(where: { $0.fileURL.standardizedFileURL.path == url.path }) {
+                        return matched
+                    }
+                    return PinnedNote(url: url, isPinnedTop: false)
+                }
+            }
             if let first = store.notes.first {
                 return first
             }
@@ -280,6 +317,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onboardingItem.target = self
         menu.addItem(onboardingItem)
 
+        let updater = UpdateManager.shared
+        let updateTitle: String
+        if let rel = updater.availableRelease {
+            updateTitle = L10n.t("发现新版本 v\(rel.version)…", "Update Available (v\(rel.version))…")
+        } else {
+            updateTitle = L10n.t("检查更新（v\(updater.currentVersion)）…", "Check for Updates (v\(updater.currentVersion))…")
+        }
+        let updateItem = NSMenuItem(title: updateTitle, action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         // 语言切换子菜单（跟随系统 / 简体中文 / English）
         let langParent = NSMenuItem(title: L10n.t("语言 / Language", "Language / 语言"), action: nil, keyEquivalent: "")
         let langSubmenu = NSMenu()
@@ -331,6 +379,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showAllWindows(forceAlwaysOnTop: true)
     }
 
+    @objc private func menuCheckForUpdates() {
+        primaryWindowController?.showAndFocus()
+        if let rel = UpdateManager.shared.availableRelease {
+            _ = rel
+            primaryWindowController?.session.onShowUpdatePanel?()
+        } else {
+            UpdateManager.shared.checkForUpdates(userInitiated: true)
+        }
+    }
+
     @objc private func menuSelectLanguage(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let lang = AppLanguage(rawValue: raw) else {
@@ -341,33 +399,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func toggleWindows() {
         let allControllers = [primaryWindowController].compactMap { $0 } + auxiliaryWindows
-        let anyVisible = allControllers.contains { $0.window?.isVisible == true }
+        let anyVisible = allControllers.contains { $0.isEffectivelyVisible }
 
-        // 按一下弹出（默认置顶 + 轻盈淡入），再按一下平滑淡出隐藏
+        // 按一下弹出，再按一下平滑淡出隐藏（尊重用户各窗口当前置顶状态）
         if anyVisible {
             for ctrl in allControllers {
                 ctrl.hideAnimated()
             }
         } else {
-            showAllWindows(forceAlwaysOnTop: true)
+            showAllWindows(forceAlwaysOnTop: false)
         }
     }
 
     private func showAllWindows(forceAlwaysOnTop: Bool = false) {
         NSApp.activate(ignoringOtherApps: true)
+        // 先展示副窗口（不抢夺焦点），最后展示并聚焦主窗口
+        for aux in auxiliaryWindows {
+            if forceAlwaysOnTop {
+                aux.session.isAlwaysOnTop = true
+                aux.applyAlwaysOnTop(true)
+            }
+            aux.showWithoutStealingFocus()
+        }
         if let primary = primaryWindowController {
             if forceAlwaysOnTop {
                 primary.session.isAlwaysOnTop = true
                 primary.applyAlwaysOnTop(true)
             }
             primary.showAndFocus()
-        }
-        for aux in auxiliaryWindows {
-            if forceAlwaysOnTop {
-                aux.session.isAlwaysOnTop = true
-                aux.applyAlwaysOnTop(true)
-            }
-            aux.window?.makeKeyAndOrderFront(nil)
         }
     }
 }

@@ -46,14 +46,24 @@ final class CalendarStatsEngine {
             }
         }
 
-        let dirURL = URL(fileURLWithPath: store.newNoteDirectoryPath, isDirectory: true)
-        if let contents = try? FileManager.default.contentsOfDirectory(
-            at: dirURL,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for u in contents {
-                let std = u.standardizedFileURL
+        let dirURL = URL(fileURLWithPath: store.newNoteDirectoryPath, isDirectory: true).standardizedFileURL
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dirURL.path),
+           let enumerator = fm.enumerator(
+               at: dirURL,
+               includingPropertiesForKeys: [.isDirectoryKey],
+               options: [.skipsHiddenFiles, .skipsPackageDescendants]
+           ) {
+            for case let fileURL as URL in enumerator {
+                let isDir = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir {
+                    let name = fileURL.lastPathComponent
+                    if name.hasPrefix(".") || name == "node_modules" {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
+                let std = fileURL.standardizedFileURL
                 let ext = std.pathExtension.lowercased()
                 if (ext == "md" || ext == "markdown"), visitedPaths.insert(std.path).inserted {
                     urlsToScan.append(std)
@@ -70,6 +80,8 @@ final class CalendarStatsEngine {
 
         // 记录当前磁盘上每个任务文本的真实完成态，方便回填本机新增日志里的完成状态
         var liveCompletionStatus: [String: (isDone: Bool, doneDate: String?)] = [:]
+        // 记录已通过磁盘显式日期（➕ YYYY-MM-DD 或日期命名文件）归入新增的任务，避免本机日志跨天重复统计
+        var addedFromDiskKeys: Set<String> = []
 
         for fileURL in urlsToScan {
             guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
@@ -136,6 +148,7 @@ final class CalendarStatsEngine {
                 }
 
                 if let addedDateKey {
+                    addedFromDiskKeys.insert("\(fileURL.path)|\(cleanText)")
                     let item = CalendarTaskItem(
                         text: cleanText,
                         kind: .added,
@@ -185,10 +198,13 @@ final class CalendarStatsEngine {
             for entry in entries {
                 let clean = Self.cleanTaskText(entry.text)
                 if clean.isEmpty { continue }
+                let taskKey = "\(entry.filePath)|\(clean)"
                 // 仅展示当前在磁盘对应 .md 文件中真实存在的任务，彻底杜绝打字中间态残留
-                guard let status = liveCompletionStatus["\(entry.filePath)|\(clean)"] else { continue }
+                guard let status = liveCompletionStatus[taskKey] else { continue }
+                // 若该任务已由文件日期或 ➕ 日期归入某天新增，不再跨天重复统计
+                if addedFromDiskKeys.contains(taskKey) { continue }
                 let existing = result[dateStr]?.added ?? []
-                if existing.contains(where: { $0.text == clean }) { continue }
+                if existing.contains(where: { $0.sourceURL.standardizedFileURL.path == entry.filePath && $0.text == clean }) { continue }
 
                 let url = URL(fileURLWithPath: entry.filePath)
                 let item = CalendarTaskItem(

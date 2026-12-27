@@ -20,6 +20,16 @@ final class PinnedNotesStore: ObservableObject {
         }
     }
 
+    @Published var lastSelectedNotePath: String? {
+        didSet {
+            if let path = lastSelectedNotePath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Keys.lastSelectedNotePath)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.lastSelectedNotePath)
+            }
+        }
+    }
+
     @Published var defaultAlwaysOnTop: Bool {
         didSet { UserDefaults.standard.set(defaultAlwaysOnTop, forKey: Keys.defaultAlwaysOnTop) }
     }
@@ -52,6 +62,9 @@ final class PinnedNotesStore: ObservableObject {
             onHotkeyChanged?(hotkeyConfig)
         }
     }
+
+    /// 全局快捷键注册是否与系统或其他软件冲突
+    @Published var hotkeyRegistrationFailed: Bool = false
 
     /// 新建日期笔记默认保存目录（同时用于任务日历扫描）
     @Published var newNoteDirectoryPath: String {
@@ -98,6 +111,7 @@ final class PinnedNotesStore: ObservableObject {
     private enum Keys {
         static let notes = "ObsidianNotes.pinnedNotes.v1"
         static let lastSelectedNoteID = "ObsidianNotes.lastSelectedNoteID.v1"
+        static let lastSelectedNotePath = "ObsidianNotes.lastSelectedNotePath.v1"
         static let defaultAlwaysOnTop = "ObsidianNotes.defaultAlwaysOnTop.v1"
         static let appearance = "ObsidianNotes.appearance.v1"
         static let language = L10n.languageDefaultsKey
@@ -195,6 +209,7 @@ final class PinnedNotesStore: ObservableObject {
            let uuid = UUID(uuidString: str) {
             self.lastSelectedNoteID = uuid
         }
+        self.lastSelectedNotePath = UserDefaults.standard.string(forKey: Keys.lastSelectedNotePath)
 
         if CommandLine.arguments.contains("--onboarding") {
             self.hasCompletedOnboarding = false
@@ -260,12 +275,24 @@ final class PinnedNotesStore: ObservableObject {
 
     func moveUp(_ note: PinnedNote) {
         guard let idx = notes.firstIndex(of: note), idx > 0 else { return }
-        notes.swapAt(idx, idx - 1)
+        let targetPinned = note.pinnedToTop
+        for prev in stride(from: idx - 1, through: 0, by: -1) {
+            if notes[prev].pinnedToTop == targetPinned {
+                notes.swapAt(idx, prev)
+                return
+            }
+        }
     }
 
     func moveDown(_ note: PinnedNote) {
         guard let idx = notes.firstIndex(of: note), idx < notes.count - 1 else { return }
-        notes.swapAt(idx, idx + 1)
+        let targetPinned = note.pinnedToTop
+        for next in (idx + 1)..<notes.count {
+            if notes[next].pinnedToTop == targetPinned {
+                notes.swapAt(idx, next)
+                return
+            }
+        }
     }
 
     /// 弹出文件选择面板，允许多选 Obsidian 的 .md 笔记文件

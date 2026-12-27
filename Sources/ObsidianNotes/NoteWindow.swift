@@ -68,6 +68,8 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
     let session: NoteWindowSession
     let isPrimary: Bool
     var onCloseAuxiliary: ((NoteWindowController) -> Void)?
+    private var visibilityToken: UInt64 = 0
+    private(set) var isEffectivelyVisible: Bool = false
 
     init(session: NoteWindowSession, isPrimary: Bool, frame: NSRect? = nil) {
         self.session = session
@@ -110,6 +112,8 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
             if self.isPrimary {
                 self.hideAnimated()
             } else {
+                self.visibilityToken &+= 1
+                self.isEffectivelyVisible = false
                 self.onCloseAuxiliary?(self)
                 win.orderOut(nil)
                 win.close()
@@ -149,11 +153,17 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
         window?.level = enabled ? NSWindow.Level(rawValue: 8) : .normal
     }
 
-    func showAndFocus() {
+    func showAndFocus(focusEnd: Bool = false) {
         guard let window else { return }
+        visibilityToken &+= 1
+        let wasVisible = window.isVisible && isEffectivelyVisible
+        isEffectivelyVisible = true
+
         NSApp.activate(ignoringOtherApps: true)
-        if !window.isVisible {
-            window.alphaValue = 0
+        if !wasVisible {
+            if !window.isVisible {
+                window.alphaValue = 0
+            }
             window.makeKeyAndOrderFront(nil)
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.16
@@ -165,17 +175,44 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
             window.makeKeyAndOrderFront(nil)
         }
         session.isWindowFocused = true
-        session.editorController.focus()
+        session.editorController.focus(toEnd: focusEnd)
+    }
+
+    func showWithoutStealingFocus() {
+        guard let window else { return }
+        visibilityToken &+= 1
+        let wasVisible = window.isVisible && isEffectivelyVisible
+        isEffectivelyVisible = true
+
+        if !wasVisible {
+            if !window.isVisible {
+                window.alphaValue = 0
+            }
+            window.orderFront(nil)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                window.animator().alphaValue = 1.0
+            }
+        } else {
+            window.alphaValue = 1.0
+            window.orderFront(nil)
+        }
     }
 
     func hideAnimated() {
-        guard let window, window.isVisible else { return }
+        guard let window, window.isVisible || isEffectivelyVisible else { return }
+        visibilityToken &+= 1
+        let token = visibilityToken
+        isEffectivelyVisible = false
+
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.12
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
             window.animator().alphaValue = 0.0
-        }, completionHandler: {
+        }, completionHandler: { [weak self] in
             Task { @MainActor in
+                guard let self, self.visibilityToken == token else { return }
                 window.orderOut(nil)
                 window.alphaValue = 1.0
             }
@@ -192,6 +229,8 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        visibilityToken &+= 1
+        isEffectivelyVisible = false
         if isPrimary {
             sender.orderOut(nil)
             return false

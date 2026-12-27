@@ -1106,3 +1106,138 @@ ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon {
   border-top: 1px solid var(--hr-color);
   margin: 14px 0;
 }
+
+/* =========================================================
+ * 原生 GFM Markdown 表格样式（通透磨砂风格，支持横向滚动防撑破浮窗）
+ * ========================================================= */
+.obsidian-table-wrap {
+  margin: 10px 0 14px 0;
+  overflow-x: auto;
+  border-radius: 10px;
+  border: 0.75px solid var(--code-border);
+  background: rgba(255, 255, 255, 0.36);
+  scrollbar-width: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-table-wrap {
+    background: rgba(255, 255, 255, 0.045);
+  }
+}
+
+.ProseMirror table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0;
+  font-size: calc(14px * var(--font-scale));
+  line-height: 1.45;
+}
+
+.ProseMirror th,
+.ProseMirror td {
+  padding: 7px 11px;
+  border-bottom: 0.75px solid var(--code-border);
+  border-right: 0.75px solid var(--code-border);
+  text-align: left;
+  vertical-align: top;
+  min-width: 68px;
+}
+
+.ProseMirror th:last-child,
+.ProseMirror td:last-child {
+  border-right: none;
+}
+
+.ProseMirror tr:last-child td {
+  border-bottom: none;
+}
+
+.ProseMirror th {
+  font-weight: 600;
+  background: var(--code-bg);
+  color: var(--text-primary);
+}
+
+/* =========================================================
+ * Obsidian 原生双链（WikiLink `[[目标]]`）：与行内提及统一的高级克制风格
+ * - 默认无彩色底块、不跳色；小文档微标 + 柔和细下划线，悬停轻浮中性灰底并微亮系统蓝
+ * ========================================================= */
+.obsidian-wiki-link {
+  display: inline;
+  padding: 1px 4px 1px 3px;
+  margin: 0 1px;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  line-height: 1.48;
+  transition: background-color 140ms ease, box-shadow 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.obsidian-wiki-link:hover {
+  background: rgba(0, 0, 0, 0.055);
+}
+
+.obsidian-wiki-link.is-selected {
+  box-shadow: 0 0 0 1.5px rgba(15, 109, 240, 0.45);
+  background: rgba(15, 109, 240, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-wiki-link:hover {
+    background: rgba(255, 255, 255, 0.09);
+  }
+  .obsidian-wiki-link.is-selected {
+    box-shadow: 0 0 0 1.5px rgba(59, 147, 255, 0.50);
+    background: rgba(59, 147, 255, 0.12);
+  }
+}
+
+.obsidian-wiki-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  margin-right: 3px;
+  vertical-align: -2px;
+  color: var(--text-secondary);
+  opacity: 0.72;
+  transition: color 140ms ease, opacity 140ms ease;
+}
+
+.obsidian-wiki-link:hover .obsidian-wiki-icon {
+  color: var(--accent);
+  opacity: 0.92;
+}
+
+.obsidian-wiki-label {
+  font-weight: 550;
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(20, 20, 23, 0.26);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2.5px;
+  transition: text-decoration-color 140ms ease, color 140ms ease;
+}
+
+.obsidian-wiki-link:hover .obsidian-wiki-label {
+  text-decoration-color: rgba(15, 109, 240, 0.46);
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-wiki-label {
+    text-decoration-color: rgba(245, 245, 247, 0.30);
+  }
+  .obsidian-wiki-link:hover .obsidian-wiki-label {
+    text-decoration-color: rgba(59, 147, 255, 0.54);
+  }
+}
+
+/* 已完成任务中的双链同步柔和变灰 */
+ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-link {
+  color: var(--text-checked);
+}
+ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-icon {
+  opacity: 0.48;
+}

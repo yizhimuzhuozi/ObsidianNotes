@@ -7,12 +7,15 @@ final class HotkeyManager {
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private var currentConfig: HotkeyConfig?
     private var callback: (() -> Void)?
 
     private init() {}
 
-    func register(config: HotkeyConfig, onTrigger: @escaping () -> Void) {
+    @discardableResult
+    func register(config: HotkeyConfig, onTrigger: @escaping () -> Void) -> Bool {
         unregister()
+        currentConfig = config
         callback = onTrigger
 
         var eventType = EventTypeSpec(
@@ -37,10 +40,10 @@ final class HotkeyManager {
             &eventHandlerRef
         )
 
-        guard status == noErr else { return }
+        guard status == noErr else { return false }
 
         let hotKeyID = EventHotKeyID(signature: OSType(0x4F424E54), id: 1) // "OBNT"
-        RegisterEventHotKey(
+        let regStatus = RegisterEventHotKey(
             config.keyCode,
             config.modifiers,
             hotKeyID,
@@ -48,6 +51,23 @@ final class HotkeyManager {
             0,
             &hotKeyRef
         )
+        if regStatus != noErr {
+            unregister()
+            return false
+        }
+        return true
+    }
+
+    /// 录制新快捷键前临时挂起已注册的全局热键，避免按下原热键直接隐藏窗口
+    func suspend() {
+        unregister()
+    }
+
+    /// 取消录制后恢复原先的全局热键
+    @discardableResult
+    func resume() -> Bool {
+        guard let config = currentConfig, let cb = callback else { return false }
+        return register(config: config, onTrigger: cb)
     }
 
     func unregister() {

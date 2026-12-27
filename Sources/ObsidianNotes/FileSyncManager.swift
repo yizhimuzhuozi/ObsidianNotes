@@ -5,12 +5,14 @@ final class FileSyncManager: ObservableObject {
     @Published private(set) var currentURL: URL?
     @Published private(set) var syncHint: String = ""
     @Published private(set) var fileMissing: Bool = false
+    @Published private(set) var saveFailed: Bool = false
 
     /// 外部文件发生变化时回调正文内容给编辑器
     var onExternalContentReload: ((String) -> Void)?
 
     private var preservedFrontmatter: String = ""
     private var lastSyncedBody: String = ""
+    private var pendingFailedBody: String?
     private var lastWriteTimestamp: Date = .distantPast
     private var fileDescriptor: Int32 = -1
     private var dispatchSource: DispatchSourceFileSystemObject?
@@ -25,6 +27,8 @@ final class FileSyncManager: ObservableObject {
         stopWatching()
         currentURL = url
         fileMissing = false
+        saveFailed = false
+        pendingFailedBody = nil
         syncHint = ""
 
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -46,21 +50,29 @@ final class FileSyncManager: ObservableObject {
     func writeBody(_ body: String) {
         guard let url = currentURL else { return }
         let normalized = Self.normalizeBody(body)
-        if normalized == Self.normalizeBody(lastSyncedBody) { return }
+        if !saveFailed && normalized == Self.normalizeBody(lastSyncedBody) { return }
 
         let previous = lastSyncedBody
-        lastSyncedBody = normalized
-        lastWriteTimestamp = Date()
-        LocalTaskActivityLog.shared.recordAddedTasks(previousMarkdown: previous, newMarkdown: normalized, fileURL: url)
-
         let fullContent = preservedFrontmatter + normalized + (normalized.isEmpty || normalized.hasSuffix("\n") ? "" : "\n")
         do {
             try fullContent.write(to: url, atomically: true, encoding: .utf8)
+            lastSyncedBody = normalized
+            lastWriteTimestamp = Date()
+            LocalTaskActivityLog.shared.recordAddedTasks(previousMarkdown: previous, newMarkdown: normalized, fileURL: url)
             fileMissing = false
+            saveFailed = false
+            pendingFailedBody = nil
             syncHint = "已同步"
         } catch {
+            pendingFailedBody = normalized
+            saveFailed = true
             syncHint = "保存失败"
         }
+    }
+
+    func retrySave() {
+        guard let pending = pendingFailedBody else { return }
+        writeBody(pending)
     }
 
     func refreshIfChangedOnDisk() {
@@ -156,21 +168,20 @@ final class FileSyncManager: ObservableObject {
         onExternalContentReload?(body)
     }
 
-    /// 无损拆分 Obsidian YAML Frontmatter (`--- ... ---`)
+    /// 无损拆分 Obsidian YAML Frontmatter (`--- ... ---`)，兼容空属性块与闭合行尾空格
     static func splitFrontmatter(_ text: String) -> (frontmatter: String, body: String) {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
-        guard normalized.hasPrefix("---\n") else {
+        let lines = normalized.components(separatedBy: "\n")
+        guard lines.count >= 2,
+              lines[0].trimmingCharacters(in: .whitespaces) == "---" else {
             return ("", normalized)
         }
-        let afterOpening = normalized.index(normalized.startIndex, offsetBy: 4)
-        if let closeRange = normalized.range(of: "\n---\n", range: afterOpening..<normalized.endIndex) {
-            let fmEnd = closeRange.upperBound
-            let fm = String(normalized[normalized.startIndex..<fmEnd])
-            let body = String(normalized[fmEnd...])
-            return (fm, body)
-        }
-        if normalized.hasSuffix("\n---") {
-            return (normalized + "\n", "")
+        for idx in 1..<lines.count {
+            if lines[idx].trimmingCharacters(in: .whitespaces) == "---" {
+                let fmLines = lines[0...idx].joined(separator: "\n") + "\n"
+                let bodyLines = (idx + 1 < lines.count) ? lines[(idx + 1)...].joined(separator: "\n") : ""
+                return (fmLines, bodyLines)
+            }
         }
         return ("", normalized)
     }

@@ -1,4 +1,4 @@
-import { Extension, Node } from '@tiptap/core'
+import { Extension, InputRule, Node } from '@tiptap/core'
 import Heading from '@tiptap/extension-heading'
 import Image from '@tiptap/extension-image'
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
@@ -39,6 +39,25 @@ function langItemLabel(item) {
   if (!item) return tEditor('自动', 'Auto')
   if (item.label) return item.label
   return isZhLocale() ? item.labelZh : item.labelEn
+}
+
+export function refreshCodeBlockLocaleLabels() {
+  document.querySelectorAll('.raycast-code-lang-wrap').forEach((wrap) => {
+    const select = wrap.querySelector('.raycast-code-lang-select')
+    const labelSpan = wrap.querySelector('.raycast-code-lang-label')
+    if (!select) return
+    select.setAttribute('aria-label', tEditor('代码语言', 'Language'))
+    Array.from(select.options).forEach((opt) => {
+      const matched = CODE_LANGUAGES.find((item) => item.value === opt.value)
+      if (matched) {
+        opt.textContent = langItemLabel(matched)
+      }
+    })
+    if (labelSpan) {
+      const matched = CODE_LANGUAGES.find((item) => item.value === select.value)
+      labelSpan.textContent = matched ? langItemLabel(matched) : (select.value || tEditor('自动', 'Auto'))
+    }
+  })
 }
 
 /**
@@ -104,17 +123,50 @@ export const EmojiSoftener = Extension.create({
           const docChanged = transactions.some((tr) => tr.docChanged)
           if (!docChanged) return null
 
-          // 收集旧文档中所有 taskItem 位置对应的 checked 状态（仅当结构稳定、是单纯点击切换 checked）
-          const changedItems = []
-          newState.doc.descendants((node, pos) => {
-            if (node.type.name !== 'taskItem') return
-            if (pos < oldState.doc.content.size) {
-              const oldNode = oldState.doc.nodeAt(pos)
-              if (oldNode && oldNode.type.name === 'taskItem' && oldNode.attrs.checked !== node.attrs.checked) {
-                changedItems.push({ pos, node, checked: Boolean(node.attrs.checked) })
+          // 仅响应真正修改了 taskItem checked 属性的事务步，彻底避免删除/移动上方任务导致位置错配误触发
+          const changedPositions = new Set()
+          for (const t of transactions) {
+            if (!t.docChanged) continue
+            if (t.getMeta('history$')) continue
+            for (let sIdx = 0; sIdx < t.steps.length; sIdx++) {
+              const step = t.steps[sIdx]
+              const json = step.toJSON?.()
+              if (!json) continue
+              const isTaskAttrStep =
+                (json.stepType === 'attr' && json.attr === 'checked') ||
+                (json.stepType === 'replaceAround' && json.slice?.content?.[0]?.type === 'taskItem')
+              if (!isTaskAttrStep) continue
+              const stepPos = typeof json.pos === 'number' ? json.pos : (typeof json.from === 'number' ? json.from : null)
+              if (stepPos === null) continue
+              const beforeDoc = t.docs[sIdx]
+              const afterDoc = sIdx + 1 < t.docs.length ? t.docs[sIdx + 1] : t.doc
+              const beforeNode = beforeDoc?.nodeAt(stepPos)
+              const afterNode = afterDoc?.nodeAt(stepPos)
+              if (
+                beforeNode?.type?.name === 'taskItem' &&
+                afterNode?.type?.name === 'taskItem' &&
+                Boolean(beforeNode.attrs.checked) !== Boolean(afterNode.attrs.checked)
+              ) {
+                let mappedPos = stepPos
+                for (let m = sIdx + 1; m < t.mapping.maps.length; m++) {
+                  mappedPos = t.mapping.maps[m].map(mappedPos)
+                }
+                changedPositions.add(mappedPos)
               }
             }
-          })
+          }
+
+          if (changedPositions.size === 0) return null
+
+          const changedItems = Array.from(changedPositions)
+            .sort((a, b) => a - b)
+            .map((pos) => {
+              const node = pos >= 0 && pos < newState.doc.content.size ? newState.doc.nodeAt(pos) : null
+              return node && node.type.name === 'taskItem'
+                ? { pos, node, checked: Boolean(node.attrs.checked) }
+                : null
+            })
+            .filter(Boolean)
 
           if (changedItems.length === 0) return null
 
@@ -452,6 +504,27 @@ export const FoldableHeading = Heading.configure({
         default: false,
         parseHTML: () => false,
         renderHTML: () => ({}),
+      },
+    }
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      Enter: () => {
+        const { state } = this.editor
+        const { selection } = state
+        const $from = selection.$from
+        if ($from.parent.type.name === 'heading' && $from.parent.attrs.folded) {
+          const headingPos = $from.before($from.depth)
+          const tr = state.tr.setNodeMarkup(headingPos, undefined, {
+            ...$from.parent.attrs,
+            folded: false,
+          })
+          tr.setMeta('headingFoldOnly', true)
+          this.editor.view.dispatch(tr)
+        }
+        // 返回 false 让默认回车逻辑继续执行，此时标题已展开，新段落不会落入隐藏区
+        return false
       },
     }
   },
@@ -1013,6 +1086,287 @@ export function createLinkBookmark({ onOpenLink, onRequestMeta, onHoverNode }) {
           },
           destroy() {
             if (unsubscribe) unsubscribe()
+          },
+        }
+      }
+    },
+  })
+}
+
+// MARK: - 6. 轻量原生 GFM Markdown 表格扩展（无损解析、编辑并写回标准 Obsidian 表格）
+
+function parseCellAlign(el) {
+  const styleAlign = (el.style?.textAlign || '').toLowerCase()
+  const attrAlign = (el.getAttribute('align') || '').toLowerCase()
+  const val = styleAlign || attrAlign
+  if (val === 'left' || val === 'center' || val === 'right') return val
+  return null
+}
+
+export const SimpleTable = Node.create({
+  name: 'table',
+  group: 'block',
+  content: 'tableRow+',
+  isolating: true,
+
+  parseHTML() {
+    return [{ tag: 'table' }]
+  },
+
+  renderHTML() {
+    return ['div', { class: 'obsidian-table-wrap' }, ['table', ['tbody', 0]]]
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      'Mod-Enter': () => {
+        const { state } = this.editor
+        const { selection } = state
+        const $from = selection.$from
+        for (let d = $from.depth; d > 0; d--) {
+          if ($from.node(d).type.name === 'table') {
+            const afterTable = $from.after(d)
+            const tr = state.tr.insert(afterTable, state.schema.nodes.paragraph.create())
+            tr.setSelection(TextSelection.near(tr.doc.resolve(afterTable + 1)))
+            this.editor.view.dispatch(tr)
+            return true
+          }
+        }
+        return false
+      },
+    }
+  },
+})
+
+export const SimpleTableRow = Node.create({
+  name: 'tableRow',
+  content: '(tableHeader | tableCell)+',
+
+  parseHTML() {
+    return [{ tag: 'tr' }]
+  },
+
+  renderHTML() {
+    return ['tr', 0]
+  },
+})
+
+export const SimpleTableHeader = Node.create({
+  name: 'tableHeader',
+  content: 'inline*',
+  isolating: true,
+
+  addAttributes() {
+    return {
+      align: {
+        default: null,
+        parseHTML: parseCellAlign,
+        renderHTML: (attrs) => (attrs.align ? { style: `text-align: ${attrs.align}` } : {}),
+      },
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'th' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['th', HTMLAttributes, 0]
+  },
+})
+
+export const SimpleTableCell = Node.create({
+  name: 'tableCell',
+  content: 'inline*',
+  isolating: true,
+
+  addAttributes() {
+    return {
+      align: {
+        default: null,
+        parseHTML: parseCellAlign,
+        renderHTML: (attrs) => (attrs.align ? { style: `text-align: ${attrs.align}` } : {}),
+      },
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'td' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['td', HTMLAttributes, 0]
+  },
+})
+
+// MARK: - 7. Obsidian 原生双链节点 (`[[目标]]` / `[[目标|别名]]` / `[[目标#标题]]`)
+
+export function formatWikiLinkDisplay(target, alias) {
+  const cleanAlias = String(alias || '').trim()
+  if (cleanAlias) return cleanAlias
+
+  const raw = String(target || '').trim()
+  if (!raw) return ''
+
+  const hashIdx = raw.indexOf('#')
+  const pathPart = hashIdx === -1 ? raw : raw.slice(0, hashIdx)
+  const headingPart = hashIdx === -1 ? '' : raw.slice(hashIdx + 1).trim()
+  const baseName = pathPart
+    .split('/')
+    .pop()
+    ?.replace(/\.(md|markdown)$/i, '')
+    .trim() || ''
+
+  if (baseName && headingPart) {
+    return `${baseName} › ${headingPart}`
+  }
+  if (!baseName && headingPart) {
+    return `#${headingPart}`
+  }
+  return baseName || raw
+}
+
+export function parseWikiLinkRaw(rawInput) {
+  const cleaned = String(rawInput || '')
+    .trim()
+    .replace(/^\[\[/, '')
+    .replace(/\]\]$/, '')
+    .trim()
+  if (!cleaned) return { target: '', alias: '' }
+  const pipeIdx = cleaned.indexOf('|')
+  if (pipeIdx !== -1) {
+    return {
+      target: cleaned.slice(0, pipeIdx).replace(/\\$/, '').trim(),
+      alias: cleaned.slice(pipeIdx + 1).trim(),
+    }
+  }
+  return { target: cleaned, alias: '' }
+}
+
+const WIKI_LINK_ICON_SVG = `<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none"><path d="M4.2 2.4H9.4L12.6 5.6V13.2C12.6 13.75 12.15 14.2 11.6 14.2H4.2C3.65 14.2 3.2 13.75 3.2 13.2V3.4C3.2 2.85 3.65 2.4 4.2 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M9.2 2.5V5.8H12.5" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>`
+
+export function createWikiLink({ onOpenWikiLink, onHoverNode }) {
+  return Node.create({
+    name: 'wikiLink',
+    group: 'inline',
+    inline: true,
+    atom: true,
+    selectable: true,
+
+    addAttributes() {
+      return {
+        target: {
+          default: '',
+          parseHTML: (el) => el.getAttribute('data-target') || '',
+          renderHTML: (attrs) => ({ 'data-target': attrs.target }),
+        },
+        alias: {
+          default: '',
+          parseHTML: (el) => el.getAttribute('data-alias') || '',
+          renderHTML: (attrs) => ({ 'data-alias': attrs.alias }),
+        },
+      }
+    },
+
+    parseHTML() {
+      return [{ tag: 'span[data-type="wiki-link"]' }]
+    },
+
+    renderHTML({ HTMLAttributes }) {
+      return ['span', { 'data-type': 'wiki-link', ...HTMLAttributes }]
+    },
+
+    renderText({ node }) {
+      return formatWikiLinkDisplay(node.attrs.target, node.attrs.alias)
+    },
+
+    addInputRules() {
+      return [
+        new InputRule({
+          find: /(^|[^!])\[\[([^\]\n]+)\]\]$/,
+          handler: ({ state, range, match }) => {
+            const $from = state.doc.resolve(range.from)
+            if ($from.parent.type.name === 'codeBlock') return null
+            if ($from.marks().some((m) => m.type.name === 'code')) return null
+
+            const parsed = parseWikiLinkRaw(match[2])
+            if (!parsed.target) return null
+
+            const prefixLen = match[1] ? match[1].length : 0
+            const replaceFrom = range.from + prefixLen
+            const node = this.type.create({
+              target: parsed.target,
+              alias: parsed.alias,
+            })
+            state.tr.replaceWith(replaceFrom, range.to, node)
+          },
+        }),
+      ]
+    },
+
+    addNodeView() {
+      return ({ node, getPos }) => {
+        const dom = document.createElement('span')
+        dom.className = 'obsidian-wiki-link'
+        dom.contentEditable = 'false'
+
+        const iconEl = document.createElement('span')
+        iconEl.className = 'obsidian-wiki-icon'
+        iconEl.innerHTML = WIKI_LINK_ICON_SVG
+
+        const labelEl = document.createElement('span')
+        labelEl.className = 'obsidian-wiki-label'
+
+        dom.appendChild(iconEl)
+        dom.appendChild(labelEl)
+
+        let currentNode = node
+
+        const syncRender = () => {
+          const target = currentNode.attrs.target || ''
+          const alias = currentNode.attrs.alias || ''
+          const display = formatWikiLinkDisplay(target, alias)
+          labelEl.textContent = display || target
+          dom.title = alias ? `${display}\n[[${target}]]` : `[[${target}]]`
+        }
+
+        syncRender()
+
+        dom.addEventListener('click', (e) => {
+          if (e.button !== 0 || e.altKey) return
+          e.preventDefault()
+          e.stopPropagation()
+          if (currentNode.attrs.target && typeof onOpenWikiLink === 'function') {
+            onOpenWikiLink(currentNode.attrs.target, currentNode.attrs.alias || '', false)
+          }
+        })
+
+        dom.addEventListener('mouseenter', () => {
+          if (typeof onHoverNode === 'function') {
+            const pos = typeof getPos === 'function' ? getPos() : null
+            onHoverNode({
+              mode: 'wikilink',
+              target: currentNode.attrs.target || '',
+              alias: currentNode.attrs.alias || '',
+              pos,
+              element: dom,
+            })
+          }
+        })
+
+        return {
+          dom,
+          update(updatedNode) {
+            if (updatedNode.type.name !== 'wikiLink') return false
+            currentNode = updatedNode
+            syncRender()
+            return true
+          },
+          selectNode() {
+            dom.classList.add('is-selected')
+          },
+          deselectNode() {
+            dom.classList.remove('is-selected')
           },
         }
       }

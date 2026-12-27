@@ -88,6 +88,7 @@ struct EditorSelectionState: Equatable {
     var codeBlock = false
     var blockquote = false
     var link = false
+    var linkHref = ""
     var taskList = false
     var bulletList = false
     var orderedList = false
@@ -105,6 +106,7 @@ struct EditorSelectionState: Equatable {
             codeBlock: dict["codeBlock"] as? Bool ?? false,
             blockquote: dict["blockquote"] as? Bool ?? false,
             link: dict["link"] as? Bool ?? false,
+            linkHref: dict["linkHref"] as? String ?? "",
             taskList: dict["taskList"] as? Bool ?? false,
             bulletList: dict["bulletList"] as? Bool ?? false,
             orderedList: dict["orderedList"] as? Bool ?? false
