@@ -5,7 +5,7 @@
 ## 1. 项目概览
 - **定位**：轻量原生 macOS 悬浮笔记与待办应用（Swift/AppKit/SwiftUI + 离线 TipTap/ProseMirror 富文本编辑器），直接双向读写本地 Obsidian `.md` 文件。
 - **目标平台**：macOS 14.0 (Sonoma)+，Universal（Apple Silicon `arm64` + Intel `x86_64`），`LSUIElement = true`（仅菜单栏常驻，不占 Dock）。
-- **当前版本**：`v0.6.8`（Bundle ID：`com.local.ObsidianNotes`，**切勿修改 Bundle ID**，否则老用户 `UserDefaults` 配置会丢失）。
+- **当前版本**：`v0.6.9`（Bundle ID：`com.local.ObsidianNotes`，**切勿修改 Bundle ID**，否则老用户 `UserDefaults` 配置会丢失）。
 - **界面语言**：简体中文 / English 双语实时切换（跟随系统，也可在 `⌘K` 命令面板或菜单栏右键免重启切换），核心实现见 `Sources/ObsidianNotes/L10n.swift`。
 
 ## 2. 目录与模块职责

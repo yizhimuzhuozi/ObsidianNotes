@@ -55,8 +55,8 @@ body {
   margin: 0;
   padding: 0;
   width: 100%;
-  min-height: 100%;
-  height: auto;
+  height: 100%;
+  overflow: hidden;
   background: transparent;
   color: var(--text-primary);
   /* 中英文与数字统一使用 PingFang SC */
@@ -65,8 +65,48 @@ body {
   font-weight: 500;
   line-height: 1.48;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
   scrollbar-width: none;
+}
+
+/* 独立全高滚动视口：配合悬浮顶栏/底栏实现 Raycast Notes 同款上下非线性平滑 Alpha 渐隐 */
+#scroll-viewport {
+  --top-fade: 0px;
+  --bottom-fade: 88px;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-top: 52px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0.06) calc(var(--top-fade) * 0.22),
+    rgba(0, 0, 0, 0.28) calc(var(--top-fade) * 0.48),
+    rgba(0, 0, 0, 0.68) calc(var(--top-fade) * 0.74),
+    rgba(0, 0, 0, 1) var(--top-fade),
+    rgba(0, 0, 0, 1) calc(100% - var(--bottom-fade)),
+    rgba(0, 0, 0, 0.68) calc(100% - var(--bottom-fade) * 0.68),
+    rgba(0, 0, 0, 0.26) calc(100% - var(--bottom-fade) * 0.40),
+    rgba(0, 0, 0, 0.06) calc(100% - var(--bottom-fade) * 0.16),
+    rgba(0, 0, 0, 0) 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0.06) calc(var(--top-fade) * 0.22),
+    rgba(0, 0, 0, 0.28) calc(var(--top-fade) * 0.48),
+    rgba(0, 0, 0, 0.68) calc(var(--top-fade) * 0.74),
+    rgba(0, 0, 0, 1) var(--top-fade),
+    rgba(0, 0, 0, 1) calc(100% - var(--bottom-fade)),
+    rgba(0, 0, 0, 0.68) calc(100% - var(--bottom-fade) * 0.68),
+    rgba(0, 0, 0, 0.26) calc(100% - var(--bottom-fade) * 0.40),
+    rgba(0, 0, 0, 0.06) calc(100% - var(--bottom-fade) * 0.16),
+    rgba(0, 0, 0, 0) 100%
+  );
 }
 
 html::-webkit-scrollbar,
@@ -85,7 +125,7 @@ body::-webkit-scrollbar,
 /* 顶部笔记页面大标题行（带左侧折叠三角，一键隐藏页面所有内容） */
 #note-header-row {
   position: relative;
-  margin: 20px 24px 8px 24px;
+  margin: 18px 24px 8px 24px;
 }
 
 #note-header-row.hidden {
@@ -103,7 +143,7 @@ body::-webkit-scrollbar,
 }
 
 #editor-root {
-  min-height: 100%;
+  min-height: calc(100% - 20px);
   width: 100%;
   transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -133,8 +173,8 @@ body::-webkit-scrollbar,
 }
 
 .ProseMirror {
-  min-height: calc(100vh - 76px);
-  padding: 2px 24px 104px 24px;
+  min-height: calc(100vh - 128px);
+  padding: 2px 24px 116px 24px;
   outline: none;
   caret-color: var(--accent);
   word-break: break-word;

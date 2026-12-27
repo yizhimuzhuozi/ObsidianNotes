@@ -241,7 +241,7 @@ final class UpdateManager: ObservableObject {
            !ver.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return AppReleaseInfo.cleanVersionString(ver)
         }
-        return "0.6.8"
+        return "0.6.9"
     }
 
     var skippedVersion: String? {

@@ -101,6 +101,47 @@ function computeTextStats(editor) {
   return { words, chars }
 }
 
+const scrollViewportEl = document.getElementById('scroll-viewport')
+
+function getScrollTop() {
+  return scrollViewportEl ? scrollViewportEl.scrollTop : window.scrollY
+}
+
+function setScrollTop(y) {
+  if (scrollViewportEl) {
+    scrollViewportEl.scrollTop = y
+  } else {
+    window.scrollTo(0, y)
+  }
+}
+
+function scrollByY(delta) {
+  if (scrollViewportEl) {
+    scrollViewportEl.scrollTop += delta
+  } else {
+    window.scrollBy({ top: delta, behavior: 'auto' })
+  }
+}
+
+/**
+ * 动态计算顶部与底部渐隐范围：
+ * - 顶部：scrollTop == 0 时渐隐高度为 0（大标题完全清晰），开始向下滚动后在 0~28px 内平滑展开至 82px 渐隐区
+ * - 底部：内容下方超出视口时对底部 88px 区域平滑渐隐，避免文字硬切并衬托底部悬浮液态玻璃工具栏
+ */
+function updateScrollEdgeFades() {
+  if (!scrollViewportEl) return
+  const top = scrollViewportEl.scrollTop
+  const maxScroll = Math.max(0, scrollViewportEl.scrollHeight - scrollViewportEl.clientHeight)
+  const topProgress = Math.min(1, Math.max(0, top / 28))
+  const topFade = Math.round(topProgress * 82)
+
+  const remaining = Math.max(0, maxScroll - top)
+  const bottomFade = maxScroll > 6 ? Math.round(Math.min(1, remaining / 24 + 0.15) * 88) : 0
+
+  scrollViewportEl.style.setProperty('--top-fade', `${topFade}px`)
+  scrollViewportEl.style.setProperty('--bottom-fade', `${Math.min(88, bottomFade)}px`)
+}
+
 let lastKeyboardScrollIntentAt = 0
 
 /**
@@ -119,15 +160,15 @@ function ensureCaretVisible(ed) {
       if (!sel || !ed.view) return
       const coords = ed.view.coordsAtPos(sel.head)
       if (!coords) return
-      const bottomSafeMargin = 92 // 避开底部悬浮玻璃工具栏
-      const topSafeMargin = 20
+      const bottomSafeMargin = 96 // 避开底部悬浮玻璃工具栏与渐隐区
+      const topSafeMargin = 78 // 避开顶部悬浮标题栏与渐隐区
       const vh = window.innerHeight
       if (coords.bottom > vh - bottomSafeMargin) {
         const delta = coords.bottom - (vh - bottomSafeMargin) + 14
-        window.scrollBy({ top: delta, behavior: 'auto' })
+        scrollByY(delta)
       } else if (coords.top < topSafeMargin) {
         const delta = coords.top - topSafeMargin - 14
-        window.scrollBy({ top: delta, behavior: 'auto' })
+        scrollByY(delta)
       }
     } catch {}
   })
@@ -186,6 +227,7 @@ const editor = new Editor({
     if (!transaction?.getMeta('preserveScroll')) {
       ensureCaretVisible(editor)
     }
+    requestAnimationFrame(updateScrollEdgeFades)
     const md = docToMarkdown(editor.state.doc)
     if (md === lastEmittedMarkdown) return
 
@@ -200,13 +242,14 @@ const editor = new Editor({
     if (!transaction?.getMeta('preserveScroll')) {
       ensureCaretVisible(editor)
     }
+    requestAnimationFrame(updateScrollEdgeFades)
   },
   onTransaction({ editor }) {
     postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
   },
   editorProps: {
-    scrollThreshold: { top: 44, bottom: 96, left: 0, right: 0 },
-    scrollMargin: { top: 44, bottom: 96, left: 0, right: 0 },
+    scrollThreshold: { top: 76, bottom: 96, left: 0, right: 0 },
+    scrollMargin: { top: 76, bottom: 96, left: 0, right: 0 },
     handlePaste(_view, event) {
       const items = event.clipboardData?.items
       if (items) {
@@ -402,7 +445,7 @@ function convertLinkMode(ctx, targetMode) {
     postToSwift({ type: 'fetchLinkMetadata', url })
   }
 
-  const savedScrollY = window.scrollY
+  const savedScrollY = getScrollTop()
   let tr = state.tr
   tr.setMeta('preserveScroll', true)
 
@@ -471,12 +514,12 @@ function convertLinkMode(ctx, targetMode) {
 
   // 禁止触发 ProseMirror 自动滚动到原光标位置，原地保持当前阅读视野纹丝不动
   editor.view.dispatch(tr)
-  if (Math.abs(window.scrollY - savedScrollY) > 1) {
-    window.scrollTo(0, savedScrollY)
+  if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+    setScrollTop(savedScrollY)
   }
   requestAnimationFrame(() => {
-    if (Math.abs(window.scrollY - savedScrollY) > 1) {
-      window.scrollTo(0, savedScrollY)
+    if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+      setScrollTop(savedScrollY)
     }
   })
   hideLinkPopover()
@@ -491,7 +534,7 @@ function renameLinkTarget(ctx, newTitle) {
     return
   }
   const { state, schema } = editor
-  const savedScrollY = window.scrollY
+  const savedScrollY = getScrollTop()
   let tr = state.tr
   tr.setMeta('preserveScroll', true)
 
@@ -522,8 +565,8 @@ function renameLinkTarget(ctx, newTitle) {
     }
   }
 
-  if (Math.abs(window.scrollY - savedScrollY) > 1) {
-    window.scrollTo(0, savedScrollY)
+  if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+    setScrollTop(savedScrollY)
   }
   hideLinkPopover()
 }
@@ -602,7 +645,7 @@ function updateWikiLinkTarget(ctx, rawInput) {
   if (pos !== null) {
     const node = state.doc.nodeAt(pos)
     if (node && node.type.name === 'wikiLink') {
-      const savedScrollY = window.scrollY
+      const savedScrollY = getScrollTop()
       const tr = state.tr.setNodeMarkup(pos, undefined, {
         ...node.attrs,
         target: parsed.target,
@@ -610,8 +653,8 @@ function updateWikiLinkTarget(ctx, rawInput) {
       })
       tr.setMeta('preserveScroll', true)
       editor.view.dispatch(tr)
-      if (Math.abs(window.scrollY - savedScrollY) > 1) {
-        window.scrollTo(0, savedScrollY)
+      if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+        setScrollTop(savedScrollY)
       }
     }
   }
@@ -909,9 +952,14 @@ editorRootEl?.addEventListener('mouseout', (e) => {
   scheduleHideLinkPopover(240)
 })
 
-window.addEventListener('scroll', () => {
+const onViewportScroll = () => {
   if (activePopoverCtx) hideLinkPopover()
-}, { passive: true })
+  updateScrollEdgeFades()
+}
+scrollViewportEl?.addEventListener('scroll', onViewportScroll, { passive: true })
+window.addEventListener('scroll', onViewportScroll, { passive: true })
+window.addEventListener('resize', updateScrollEdgeFades, { passive: true })
+requestAnimationFrame(updateScrollEdgeFades)
 
 // 复选框点击时立即同步写回
 document.addEventListener('change', (e) => {
@@ -1097,6 +1145,8 @@ window.ObsidianEditor = {
       }
       requestAnimationFrame(() => {
         editorRootEl?.classList.remove('note-entering')
+        setScrollTop(0)
+        updateScrollEdgeFades()
       })
       lastEmittedMarkdown = docToMarkdown(editor.state.doc)
       postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
@@ -1117,6 +1167,7 @@ window.ObsidianEditor = {
   setFontScale(scale) {
     const val = Number(scale) || 1
     document.documentElement.style.setProperty('--font-scale', String(val))
+    requestAnimationFrame(updateScrollEdgeFades)
   },
 
   setLocale(lang) {

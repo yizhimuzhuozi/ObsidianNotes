@@ -31,13 +31,15 @@ const html = `<!doctype html>
   <style>${cssCode}</style>
 </head>
 <body>
-  <div id="note-header-row" class="foldable-heading-row level-1 hidden">
-    <button id="note-header-fold-btn" type="button" class="heading-fold-btn" title="折叠 / 展开全部内容">
-      <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><path d="M2 3.2L10 3.2L6 9.2Z"/></svg>
-    </button>
-    <div id="note-header-title"></div>
+  <div id="scroll-viewport">
+    <div id="note-header-row" class="foldable-heading-row level-1 hidden">
+      <button id="note-header-fold-btn" type="button" class="heading-fold-btn" title="折叠 / 展开全部内容">
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><path d="M2 3.2L10 3.2L6 9.2Z"/></svg>
+      </button>
+      <div id="note-header-title"></div>
+    </div>
+    <div id="editor-root"></div>
   </div>
-  <div id="editor-root"></div>
   <script>${jsCode}</script>
 </body>
 </html>

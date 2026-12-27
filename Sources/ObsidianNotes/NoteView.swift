@@ -213,9 +213,9 @@ extension Color {
     static var raycastBottomCapsuleFill: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 1.0, alpha: 0.05)
+                return NSColor(calibratedRed: 0.19, green: 0.19, blue: 0.21, alpha: 0.62)
             } else {
-                return NSColor(calibratedWhite: 1.0, alpha: 0.16)
+                return NSColor(calibratedRed: 0.97, green: 0.975, blue: 0.985, alpha: 0.72)
             }
         })
     }
@@ -284,9 +284,9 @@ extension Color {
     static var raycastToolbarIcon: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 0.80, alpha: 0.72)
+                return NSColor(calibratedWhite: 0.84, alpha: 0.76)
             } else {
-                return NSColor(calibratedRed: 0.28, green: 0.28, blue: 0.31, alpha: 0.54)
+                return NSColor(calibratedRed: 0.24, green: 0.24, blue: 0.27, alpha: 0.62)
             }
         })
     }
@@ -294,9 +294,9 @@ extension Color {
     static var raycastToolbarIconActive: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedWhite: 0.98, alpha: 0.96)
+                return NSColor(calibratedWhite: 0.98, alpha: 0.98)
             } else {
-                return NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.10, alpha: 0.92)
+                return NSColor(calibratedRed: 0.06, green: 0.06, blue: 0.08, alpha: 0.94)
             }
         })
     }
@@ -412,31 +412,75 @@ extension Color {
     }
 }
 
-/// 顶部通透磨砂玻璃胶囊
-private struct TopGlassCapsule: View {
-    var body: some View {
-        Capsule()
-            .fill(.ultraThinMaterial)
-            .overlay(Capsule().fill(Color.raycastTopCapsuleFill))
-            .overlay(Capsule().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.75))
-            .shadow(color: Color.black.opacity(0.05), radius: 5, x: 0, y: 1.5)
+/// Raycast Notes 同款液态玻璃胶囊修饰器（macOS 26+ 原生 Liquid Glass；macOS 14–15 窗口内实时毛玻璃降级）
+private struct RaycastLiquidGlassCapsule: ViewModifier {
+    var interactive: Bool = false
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(interactive ? .regular.interactive() : .regular, in: .capsule)
+        } else {
+            content
+                .background(
+                    ZStack {
+                        VisualEffectBackground(material: .popover, blendingMode: .withinWindow, cornerRadius: 20)
+                        Capsule().fill(Color.raycastBottomCapsuleFill)
+                    }
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.raycastGlassTopHighlight, Color.raycastGlassBottomHighlight],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.9
+                            )
+                            .padding(0.5)
+                    )
+                    .overlay(Capsule().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.7))
+                    .shadow(color: Color.black.opacity(0.11), radius: 10, x: 0, y: 3)
+                    .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+                )
+        }
     }
 }
 
-/// 底部超清透玻璃描边胶囊
-private struct BottomTransparentGlassCapsule: View {
-    var body: some View {
-        Capsule()
-            .fill(Color.raycastBottomCapsuleFill)
-            .overlay(Capsule().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.85))
-    }
-}
+/// Raycast Notes 同款液态玻璃圆形按钮修饰器（macOS 26+ 原生 Liquid Glass；macOS 14–15 窗口内实时毛玻璃降级）
+private struct RaycastLiquidGlassCircle: ViewModifier {
+    var interactive: Bool = true
 
-private struct BottomTransparentGlassCircle: View {
-    var body: some View {
-        Circle()
-            .fill(Color.raycastBottomCapsuleFill)
-            .overlay(Circle().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.85))
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .glassEffect(interactive ? .regular.interactive() : .regular, in: .circle)
+        } else {
+            content
+                .background(
+                    ZStack {
+                        VisualEffectBackground(material: .popover, blendingMode: .withinWindow, cornerRadius: 20)
+                        Circle().fill(Color.raycastBottomCapsuleFill)
+                    }
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.raycastGlassTopHighlight, Color.raycastGlassBottomHighlight],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.9
+                            )
+                            .padding(0.5)
+                    )
+                    .overlay(Circle().strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.7))
+                    .shadow(color: Color.black.opacity(0.11), radius: 10, x: 0, y: 3)
+                    .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+                )
+        }
     }
 }
 
@@ -719,18 +763,25 @@ struct NoteView: View {
                 .transition(.opacity)
                 .zIndex(80)
             } else {
+                // 主编辑区铺满全窗，支持文字向上穿过顶栏、向下穿过底栏时平滑渐隐
+                mainContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // 悬浮顶栏（位于内容之上，不硬切滚动文字）
                 VStack(spacing: 0) {
                     topBar
                     if syncManager.saveFailed && session.currentNote != nil {
                         saveErrorBanner
                     }
-                    mainContent
+                    Spacer(minLength: 0)
                 }
+                .zIndex(20)
 
                 if session.currentNote != nil {
                     bottomFloatingToolbar
                         .padding(.bottom, 14)
                         .padding(.horizontal, 14)
+                        .zIndex(25)
                 }
 
                 if ui.activeOverlay != .none {
@@ -1203,7 +1254,7 @@ struct NoteView: View {
                 }
                 .padding(.horizontal, 8)
                 .frame(height: 36)
-                .background(TopGlassCapsule())
+                .modifier(RaycastLiquidGlassCapsule(interactive: false))
                 .padding(.trailing, 14)
                 .opacity(chromeVisible ? 1.0 : 0.0)
                 .animation(.easeInOut(duration: 0.16), value: chromeVisible)
@@ -1324,7 +1375,7 @@ struct NoteView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.horizontal, 22)
-        .padding(.top, 20)
+        .padding(.top, 70)
     }
 
     private func missingFileView(note: PinnedNote) -> some View {
@@ -1354,123 +1405,150 @@ struct NoteView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: 底部超清透玻璃胶囊工具栏（8 个图标间距严格均衡）
+    // MARK: 底部液态玻璃悬浮格式工具栏（对标 Raycast Notes：居中玻璃胶囊 + 贴右独立关闭圆钮）
+
+    private var formatBarCapsule: some View {
+        HStack(spacing: 2) {
+            DropdownToolbarButton(
+                isActive: editorController.selectionState.hasHeading || ui.activeOverlay == .heading,
+                helpText: L10n.t("标题层级", "Headings")
+            ) {
+                HeadingGlyph()
+            } action: {
+                ui.toggle(.heading)
+            }
+
+            DropdownToolbarButton(
+                isActive: editorController.selectionState.hasTextStyle || ui.activeOverlay == .textStyle,
+                helpText: L10n.t("文字样式", "Text Style")
+            ) {
+                SerifIGlyph()
+            } action: {
+                ui.toggle(.textStyle)
+            }
+
+            FormatIconButton(
+                isActive: editorController.selectionState.link,
+                helpText: L10n.t("插入链接", "Insert Link")
+            ) {
+                Image(systemName: "link")
+                    .font(.system(size: 14.5, weight: .medium))
+            } action: {
+                ui.dismissOverlay()
+                ui.linkInputText = editorController.selectionState.linkHref
+                ui.showLinkPrompt = true
+            }
+
+            FormatIconButton(
+                isActive: false,
+                helpText: L10n.t("插入图片", "Insert Image")
+            ) {
+                Image(systemName: "photo")
+                    .font(.system(size: 14.5, weight: .medium))
+            } action: {
+                ui.dismissOverlay()
+                pickImageToInsert()
+            }
+
+            FormatIconButton(
+                isActive: editorController.selectionState.code,
+                helpText: L10n.t("行内代码", "Inline Code")
+            ) {
+                InlineCodeGlyph()
+            } action: {
+                ui.dismissOverlay()
+                editorController.execCommand("code")
+            }
+
+            toolbarDivider
+
+            FormatIconButton(
+                isActive: editorController.selectionState.codeBlock,
+                helpText: L10n.t("代码块", "Code Block")
+            ) {
+                CodeBlockGlyph()
+            } action: {
+                ui.dismissOverlay()
+                editorController.execCommand("codeBlock")
+            }
+
+            FormatIconButton(
+                isActive: editorController.selectionState.blockquote,
+                helpText: L10n.t("引用", "Quote")
+            ) {
+                QuoteGlyph()
+            } action: {
+                ui.dismissOverlay()
+                editorController.execCommand("blockquote")
+            }
+
+            toolbarDivider
+
+            DropdownToolbarButton(
+                isActive: editorController.selectionState.hasList || ui.activeOverlay == .list,
+                helpText: L10n.t("待办清单与列表", "Tasks & Lists")
+            ) {
+                ChecklistGlyph()
+            } action: {
+                ui.toggle(.list)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 12)
+        .frame(height: 39)
+        .modifier(RaycastLiquidGlassCapsule(interactive: false))
+    }
+
+    private var closeFormatBarButton: some View {
+        Button {
+            ui.dismissOverlay()
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                ui.showFormatBar = false
+            }
+        } label: {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Color.raycastIcon)
+                .frame(width: 39, height: 39)
+                .contentShape(Circle())
+                .modifier(RaycastLiquidGlassCircle(interactive: true))
+        }
+        .buttonStyle(.plain)
+        .help(L10n.t("隐藏格式工具栏", "Hide formatting bar"))
+    }
 
     private var bottomFloatingToolbar: some View {
-        HStack(spacing: 10) {
+        Group {
             if ui.showFormatBar {
-                Spacer(minLength: 0)
-
-                HStack(spacing: 2) {
-                    DropdownToolbarButton(
-                        isActive: editorController.selectionState.hasHeading || ui.activeOverlay == .heading,
-                        helpText: L10n.t("标题层级", "Headings")
-                    ) {
-                        HeadingGlyph()
-                    } action: {
-                        ui.toggle(.heading)
-                    }
-
-                    DropdownToolbarButton(
-                        isActive: editorController.selectionState.hasTextStyle || ui.activeOverlay == .textStyle,
-                        helpText: L10n.t("文字样式", "Text Style")
-                    ) {
-                        SerifIGlyph()
-                    } action: {
-                        ui.toggle(.textStyle)
-                    }
-
-                    FormatIconButton(
-                        isActive: editorController.selectionState.link,
-                        helpText: L10n.t("插入链接", "Insert Link")
-                    ) {
-                        Image(systemName: "link")
-                            .font(.system(size: 14.5, weight: .medium))
-                    } action: {
-                        ui.dismissOverlay()
-                        ui.linkInputText = editorController.selectionState.linkHref
-                        ui.showLinkPrompt = true
-                    }
-
-                    FormatIconButton(
-                        isActive: false,
-                        helpText: L10n.t("插入图片", "Insert Image")
-                    ) {
-                        Image(systemName: "photo")
-                            .font(.system(size: 14.5, weight: .medium))
-                    } action: {
-                        ui.dismissOverlay()
-                        pickImageToInsert()
-                    }
-
-                    FormatIconButton(
-                        isActive: editorController.selectionState.code,
-                        helpText: L10n.t("行内代码", "Inline Code")
-                    ) {
-                        InlineCodeGlyph()
-                    } action: {
-                        ui.dismissOverlay()
-                        editorController.execCommand("code")
-                    }
-
-                    toolbarDivider
-
-                    FormatIconButton(
-                        isActive: editorController.selectionState.codeBlock,
-                        helpText: L10n.t("代码块", "Code Block")
-                    ) {
-                        CodeBlockGlyph()
-                    } action: {
-                        ui.dismissOverlay()
-                        editorController.execCommand("codeBlock")
-                    }
-
-                    FormatIconButton(
-                        isActive: editorController.selectionState.blockquote,
-                        helpText: L10n.t("引用", "Quote")
-                    ) {
-                        QuoteGlyph()
-                    } action: {
-                        ui.dismissOverlay()
-                        editorController.execCommand("blockquote")
-                    }
-
-                    toolbarDivider
-
-                    DropdownToolbarButton(
-                        isActive: editorController.selectionState.hasList || ui.activeOverlay == .list,
-                        helpText: L10n.t("待办清单与列表", "Tasks & Lists")
-                    ) {
-                        ChecklistGlyph()
-                    } action: {
-                        ui.toggle(.list)
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 12)
-                .frame(height: 39)
-                .background(BottomTransparentGlassCapsule())
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-
-                if chromeVisible {
-                    Button {
-                        ui.dismissOverlay()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            ui.showFormatBar = false
+                GeometryReader { geo in
+                    if geo.size.width >= 402 {
+                        ZStack {
+                            formatBarCapsule
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                            if chromeVisible {
+                                HStack {
+                                    Spacer(minLength: 0)
+                                    closeFormatBarButton
+                                        .transition(.opacity)
+                                }
+                            }
                         }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(Color.raycastIcon)
-                            .frame(width: 39, height: 39)
-                            .background(BottomTransparentGlassCircle())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            formatBarCapsule
+                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                            if chromeVisible {
+                                closeFormatBarButton
+                                    .transition(.opacity)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .buttonStyle(.plain)
-                    .help(L10n.t("隐藏格式工具栏", "Hide formatting bar"))
-                    .transition(.opacity)
                 }
-
-                Spacer(minLength: 0)
+                .frame(height: 39)
             } else {
                 ZStack {
                     // 底部居中字数/字符数统计（点击切换，悬停弹出白色胶囊提示）
@@ -1532,7 +1610,8 @@ struct NoteView: View {
                             SerifTGlyph()
                                 .foregroundStyle(Color.raycastIcon)
                                 .frame(width: 39, height: 39)
-                                .background(BottomTransparentGlassCircle())
+                                .contentShape(Circle())
+                                .modifier(RaycastLiquidGlassCircle(interactive: true))
                         }
                         .buttonStyle(.plain)
                         .help(L10n.t("显示格式工具栏", "Show formatting bar"))
@@ -1540,6 +1619,7 @@ struct NoteView: View {
                     }
                 }
                 .frame(maxWidth: .infinity)
+                .frame(height: 39)
             }
         }
         .animation(.easeInOut(duration: 0.16), value: chromeVisible)
