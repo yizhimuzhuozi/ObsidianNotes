@@ -10,7 +10,7 @@
   --code-bg: rgba(0, 0, 0, 0.048);
   --code-border: rgba(0, 0, 0, 0.06);
   --hr-color: rgba(0, 0, 0, 0.09);
-  --selection-bg: rgba(15, 109, 240, 0.18);
+  --selection-bg: rgba(24, 128, 255, 0.30);
 
   /* 浅色语法高亮配色（贴近 Raycast / Xcode） */
   --hljs-keyword: #9b2393;
@@ -34,7 +34,7 @@
     --code-bg: rgba(255, 255, 255, 0.08);
     --code-border: rgba(255, 255, 255, 0.09);
     --hr-color: rgba(255, 255, 255, 0.12);
-    --selection-bg: rgba(59, 147, 255, 0.28);
+    --selection-bg: rgba(59, 147, 255, 0.36);
 
     --hljs-keyword: #fc5fa3;
     --hljs-type: #5dd8ff;
@@ -44,6 +44,88 @@
     --hljs-func: #67b7a4;
     --hljs-attr: #d9c97c;
   }
+}
+
+/* Allo 英文字体与 PingFang SC 中文精准字重/斜体对齐 */
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-Light"), local("Allo Light");
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-LightOblique"), local("Allo Light Oblique");
+  font-weight: 300;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-Regular"), local("Allo Regular");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-Oblique"), local("Allo Oblique");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-Medium"), local("Allo Medium");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-MediumOblique"), local("Allo Medium Oblique");
+  font-weight: 500;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-SemiBold"), local("Allo SemiBold");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-SemiBoldOblique"), local("Allo SemiBold Oblique");
+  font-weight: 600;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-Bold"), local("Allo Bold");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
+}
+@font-face {
+  font-family: "AlloMatched";
+  src: local("Allo-BoldOblique"), local("Allo Bold Oblique");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-205E;
 }
 
 * {
@@ -59,13 +141,35 @@ body {
   overflow: hidden;
   background: transparent;
   color: var(--text-primary);
-  /* 中英文与数字统一使用 PingFang SC */
-  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", sans-serif;
+  /* 英文与数字优先 Allo（真字重/真斜体），中文统一回退 PingFang SC */
+  font-family: "AlloMatched", "PingFang SC", -apple-system, BlinkMacSystemFont, "Hiragino Sans GB", sans-serif;
   font-size: calc(16.2px * var(--font-scale));
   font-weight: 500;
   line-height: 1.48;
   -webkit-font-smoothing: antialiased;
+  font-synthesis: none;
   scrollbar-width: none;
+}
+
+/* 粗体与粗斜体统一走 600，精准对齐 PingFang SC Semibold 与 Allo SemiBold */
+.ProseMirror strong,
+.ProseMirror b {
+  font-weight: 600;
+}
+
+.ProseMirror em,
+.ProseMirror i {
+  font-style: italic;
+  font-synthesis: style;
+}
+
+.ProseMirror strong em,
+.ProseMirror em strong,
+.ProseMirror b i,
+.ProseMirror i b {
+  font-weight: 600;
+  font-style: italic;
+  font-synthesis: style;
 }
 
 /* 独立全高滚动视口：配合悬浮顶栏/底栏实现 Raycast Notes 同款上下非线性平滑 Alpha 渐隐 */
@@ -118,7 +222,30 @@ body::-webkit-scrollbar,
   background: transparent !important;
 }
 
+/* Raycast Notes 同款紧凑文字选区：容器与块间距选区设为透明，彻底消除跨行选择时的整行空白蓝条 */
 ::selection {
+  background: transparent;
+}
+
+.ProseMirror p::selection,
+.ProseMirror p *::selection,
+.ProseMirror h1::selection,
+.ProseMirror h1 *::selection,
+.ProseMirror h2::selection,
+.ProseMirror h2 *::selection,
+.ProseMirror h3::selection,
+.ProseMirror h3 *::selection,
+.ProseMirror h4::selection,
+.ProseMirror h4 *::selection,
+.ProseMirror pre::selection,
+.ProseMirror pre *::selection,
+.ProseMirror code::selection,
+.ProseMirror code *::selection,
+.ProseMirror td::selection,
+.ProseMirror td *::selection,
+.ProseMirror th::selection,
+.ProseMirror th *::selection,
+#note-header-title::selection {
   background: var(--selection-bg);
 }
 
@@ -133,7 +260,7 @@ body::-webkit-scrollbar,
 }
 
 #note-header-title {
-  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "AlloMatched", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: calc(26px * var(--font-scale));
   font-weight: 600;
   line-height: 1.24;
@@ -177,7 +304,11 @@ body::-webkit-scrollbar,
   padding: 2px 24px 116px 24px;
   outline: none;
   caret-color: var(--accent);
-  word-break: break-word;
+  /* 启用严格中文避头尾（Kinsoku）断行规则，禁止标点出现在行首 */
+  word-break: normal;
+  overflow-wrap: break-word;
+  line-break: strict;
+  hanging-punctuation: allow-end;
 }
 
 .ProseMirror > * {
@@ -192,14 +323,14 @@ body::-webkit-scrollbar,
 
 .foldable-heading-row .heading-fold-btn {
   position: absolute;
-  left: -23px;
+  left: -13px;
   top: 50%;
   transform: translateY(-50%) scale(0.88);
-  width: 20px;
-  height: 24px;
+  width: 13px;
+  height: 22px;
   padding: 0;
   border: none;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   color: rgba(20, 20, 23, 0.48);
   display: inline-flex;
@@ -208,6 +339,13 @@ body::-webkit-scrollbar,
   cursor: pointer;
   opacity: 0;
   transition: opacity 160ms ease, transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 150ms ease, color 150ms ease;
+}
+
+#note-header-row .heading-fold-btn {
+  left: -22px;
+  width: 20px;
+  height: 24px;
+  border-radius: 6px;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -268,7 +406,7 @@ body::-webkit-scrollbar,
 }
 
 .ProseMirror h1 {
-  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "AlloMatched", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: calc(26px * var(--font-scale));
   font-weight: 600;
   line-height: 1.24;
@@ -278,7 +416,7 @@ body::-webkit-scrollbar,
 }
 
 .ProseMirror h2 {
-  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "AlloMatched", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: calc(20px * var(--font-scale));
   font-weight: 600;
   line-height: 1.30;
@@ -288,7 +426,7 @@ body::-webkit-scrollbar,
 }
 
 .ProseMirror h3 {
-  font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "AlloMatched", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: calc(17px * var(--font-scale));
   font-weight: 600;
   line-height: 1.36;
@@ -337,6 +475,114 @@ body::-webkit-scrollbar,
 
 .ProseMirror ul[data-type="taskList"] > li[data-checked="true"] .obsidian-done-emoji {
   opacity: 0.56;
+}
+
+/* 完成日期折为与日历同款极简小绿点，采用 0 宽悬挂排版彻底杜绝独自掉到下一行开头；
+   悬停浮现 Liquid Glass 日期胶囊（底层 .md 保留 ✅ YYYY-MM-DD） */
+.obsidian-done-dot {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: calc(14px * var(--font-scale));
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
+  color: transparent;
+  font-size: 0;
+  line-height: 0;
+  overflow: visible;
+  cursor: default;
+}
+
+/* 悬挂在行尾字右侧 6px 处的小绿点（带隐形外扩悬停热区，鼠标轻移稳定触发不闪烁） */
+.obsidian-done-dot::before {
+  content: "";
+  position: absolute;
+  left: calc(1px * var(--font-scale));
+  top: 50%;
+  width: calc(6px * var(--font-scale));
+  height: calc(6px * var(--font-scale));
+  padding: 5px;
+  box-sizing: content-box;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  background: #30b467;
+  background-clip: content-box;
+  opacity: 0.88;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, filter 180ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-done-dot::before {
+    background: #3ed17a;
+    background-clip: content-box;
+  }
+}
+
+.obsidian-done-dot:hover {
+  z-index: 50;
+}
+
+.obsidian-done-dot:hover::before {
+  opacity: 1;
+  transform: translateY(-50%) scale(1.24);
+  filter: drop-shadow(0 0 3px rgba(48, 180, 103, 0.45));
+}
+
+.obsidian-done-dot::after {
+  content: attr(data-done-date);
+  position: absolute;
+  left: calc(9px * var(--font-scale));
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%) translateY(4px) scale(0.94);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(246, 247, 250, 0.93) 100%);
+  backdrop-filter: blur(28px) saturate(195%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  border: 0.75px solid rgba(0, 0, 0, 0.09);
+  color: rgba(20, 20, 24, 0.90);
+  font-family: "AlloMatched", "PingFang SC", -apple-system, sans-serif;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.10),
+    0 1.5px 4px rgba(0, 0, 0, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
+  transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 60;
+}
+
+.obsidian-done-dot:hover::after {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-done-dot:hover::before {
+    filter: drop-shadow(0 0 3px rgba(62, 209, 122, 0.50));
+  }
+  .obsidian-done-dot::after {
+    background: linear-gradient(180deg, rgba(52, 52, 58, 0.95) 0%, rgba(36, 36, 42, 0.92) 100%);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: rgba(245, 245, 247, 0.95);
+    box-shadow:
+      0 12px 28px rgba(0, 0, 0, 0.42),
+      0 1.5px 4px rgba(0, 0, 0, 0.22),
+      inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
+      inset 0 -0.75px 0 rgba(0, 0, 0, 0.18);
+  }
+}
+
+/* 一键隐藏已完成任务 */
+body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checked="true"] {
+  display: none !important;
 }
 
 /* ================================
@@ -1280,4 +1526,489 @@ ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-link {
 }
 ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-icon {
   opacity: 0.48;
+}
+
+/* =========================================================
+ * Raycast Notes 同款行级 6 点拖拽手柄 + 蓝色落点线 + 毛玻璃预览条
+ * ========================================================= */
+.block-drag-handle {
+  position: absolute;
+  top: 0;
+  left: 3px;
+  width: 18px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(20, 20, 23, 0.44);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.92);
+  transition:
+    opacity 150ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms ease,
+    color 140ms ease;
+  z-index: 26;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.block-drag-handle.is-compact {
+  width: 11px;
+  border-radius: 4px;
+  background: transparent;
+}
+
+.block-drag-handle.is-compact svg {
+  width: 9px;
+  height: 13px;
+}
+
+.block-drag-handle.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+
+.block-drag-handle:hover {
+  background: rgba(0, 0, 0, 0.075);
+  color: rgba(20, 20, 23, 0.78);
+}
+
+.block-drag-handle.is-dragging,
+.block-drag-handle:active {
+  cursor: grabbing;
+  background: rgba(15, 109, 240, 0.14);
+  color: var(--accent);
+  transform: scale(0.96);
+}
+
+@media (prefers-color-scheme: dark) {
+  .block-drag-handle {
+    background: transparent;
+    color: rgba(245, 245, 247, 0.50);
+  }
+  .block-drag-handle.is-compact {
+    background: transparent;
+  }
+  .block-drag-handle:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: rgba(245, 245, 247, 0.88);
+  }
+  .block-drag-handle.is-dragging,
+  .block-drag-handle:active {
+    background: rgba(59, 147, 255, 0.22);
+    color: var(--accent);
+  }
+}
+
+/* 正在拖拽时的全局态与源块淡化 */
+body.is-dragging-block,
+body.is-dragging-block * {
+  cursor: grabbing !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+.is-drag-source {
+  opacity: 0.36 !important;
+  transition: opacity 140ms ease;
+}
+
+/* 蓝色水平目标落点指示线 */
+.block-drop-indicator {
+  position: absolute;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0.96);
+  transition: opacity 110ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 32;
+}
+
+.block-drop-indicator::before {
+  content: "";
+  position: absolute;
+  left: -3px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translateY(-50%);
+}
+
+.block-drop-indicator.is-visible {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+/* 鼠标跟随毛玻璃预览胶囊 */
+.block-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  max-width: 240px;
+  padding: 5px 11px;
+  border-radius: 9px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.86) 0%, rgba(246, 247, 250, 0.76) 100%);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 0.75px solid rgba(0, 0, 0, 0.08);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.12),
+    0 1.5px 4px rgba(0, 0, 0, 0.06);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 90;
+  will-change: transform, opacity;
+  transition: opacity 120ms ease;
+}
+
+.block-drag-ghost.is-visible {
+  opacity: 1;
+}
+
+@media (prefers-color-scheme: dark) {
+  .block-drag-ghost {
+    background: linear-gradient(180deg, rgba(54, 54, 60, 0.84) 0%, rgba(36, 36, 42, 0.78) 100%);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow:
+      0 10px 28px rgba(0, 0, 0, 0.40),
+      0 1.5px 4px rgba(0, 0, 0, 0.24);
+  }
+}
+
+/* =========================================================
+ * Notion 风格划词蓝色注释（仅选中文字时浮现添加按钮 + 划词淡蓝高亮底线 + 蓝色毛玻璃浮窗）
+ * ========================================================= */
+
+/* 被注释的文字：类似 Notion 选中文字加评论的柔和蓝色高亮 + 底部蓝色实线 */
+.notion-comment-mark {
+  background: rgba(15, 109, 240, 0.12);
+  border-bottom: 2px solid rgba(15, 109, 240, 0.56);
+  border-radius: 2px 2px 0 0;
+  padding: 0 1px 1px 1px;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-bottom-color 140ms ease;
+}
+
+.notion-comment-mark:hover {
+  background: rgba(15, 109, 240, 0.20);
+  border-bottom-color: rgba(15, 109, 240, 0.82);
+}
+
+@media (prefers-color-scheme: dark) {
+  .notion-comment-mark {
+    background: rgba(59, 147, 255, 0.18);
+    border-bottom-color: rgba(88, 166, 255, 0.66);
+  }
+  .notion-comment-mark:hover {
+    background: rgba(59, 147, 255, 0.28);
+    border-bottom-color: rgba(120, 188, 255, 0.90);
+  }
+}
+
+/* 仅在选中文字时浮现的 Liquid Glass「注释」悬浮胶囊按钮（对齐底部工具栏质感） */
+.selection-comment-pill {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px 0 10px;
+  border-radius: 999px;
+  border: 0.75px solid rgba(0, 0, 0, 0.09);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(247, 248, 250, 0.76) 100%);
+  backdrop-filter: blur(28px) saturate(195%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.10),
+    0 1.5px 4px rgba(0, 0, 0, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
+  color: rgba(20, 20, 24, 0.84);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 94;
+  opacity: 0;
+  transform: translateY(4px) scale(0.95);
+  transition: opacity 130ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease, color 120ms ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.selection-comment-pill.hidden {
+  display: none;
+}
+
+.selection-comment-pill.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.selection-comment-pill:hover {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(250, 251, 253, 0.78) 100%);
+  border-color: rgba(0, 0, 0, 0.13);
+  color: var(--text-primary);
+}
+
+.selection-comment-pill:active {
+  transform: scale(0.95);
+}
+
+@media (prefers-color-scheme: dark) {
+  .selection-comment-pill {
+    background: linear-gradient(180deg, rgba(54, 54, 60, 0.82) 0%, rgba(34, 34, 40, 0.75) 100%);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: rgba(245, 245, 247, 0.90);
+    box-shadow:
+      0 10px 26px rgba(0, 0, 0, 0.42),
+      0 1.5px 4px rgba(0, 0, 0, 0.22),
+      inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
+      inset 0 -0.75px 0 rgba(0, 0, 0, 0.18);
+  }
+  .selection-comment-pill:hover {
+    background: linear-gradient(180deg, rgba(64, 64, 72, 0.86) 0%, rgba(44, 44, 50, 0.78) 100%);
+    border-color: rgba(255, 255, 255, 0.26);
+    color: #ffffff;
+  }
+}
+
+/* Liquid Glass 评论查看与编辑浮窗（与底部工具栏同材质，适度磨砂保证文字清晰易读） */
+.comment-popover {
+  position: fixed;
+  width: 276px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(247, 248, 250, 0.76) 100%);
+  backdrop-filter: blur(28px) saturate(195%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  border: 0.75px solid rgba(0, 0, 0, 0.09);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.11),
+    0 2px 6px rgba(0, 0, 0, 0.05),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
+  color: var(--text-primary);
+  z-index: 95;
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.comment-popover.hidden {
+  display: none;
+}
+
+.comment-popover.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.comment-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 7px;
+}
+
+.comment-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(20, 20, 24, 0.62);
+}
+
+.comment-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.comment-popover-icon-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: rgba(20, 20, 24, 0.52);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.comment-popover-icon-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--text-primary);
+}
+
+.comment-popover-icon-btn.is-danger:hover {
+  background: rgba(235, 64, 52, 0.11);
+  color: #d93025;
+}
+
+.comment-popover-body {
+  font-size: 13.5px;
+  font-weight: 450;
+  line-height: 1.52;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+  padding: 2px 0;
+}
+
+.comment-popover-textarea {
+  width: 100%;
+  min-height: 56px;
+  max-height: 140px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: 0.75px solid rgba(0, 0, 0, 0.09);
+  background: rgba(255, 255, 255, 0.76);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.03);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 450;
+  line-height: 1.48;
+  resize: none;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.comment-popover-textarea:focus {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 109, 240, 0.45);
+  box-shadow: 0 0 0 2.5px rgba(15, 109, 240, 0.12);
+}
+
+.comment-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 9px;
+  gap: 8px;
+}
+
+.comment-popover-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.comment-popover-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.comment-popover-text-btn {
+  padding: 4px 9px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.comment-popover-text-btn:hover {
+  background: rgba(0, 0, 0, 0.06);
+  color: var(--text-primary);
+}
+
+.comment-popover-text-btn.is-danger {
+  color: #d93025;
+}
+
+.comment-popover-text-btn.is-danger:hover {
+  background: rgba(235, 64, 52, 0.10);
+}
+
+.comment-popover-primary-btn {
+  padding: 4px 12px;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.comment-popover-primary-btn:hover {
+  opacity: 0.92;
+}
+
+.comment-popover-primary-btn:active {
+  transform: scale(0.96);
+}
+
+@media (prefers-color-scheme: dark) {
+  .comment-popover {
+    background: linear-gradient(180deg, rgba(54, 54, 60, 0.82) 0%, rgba(34, 34, 40, 0.75) 100%);
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow:
+      0 16px 38px rgba(0, 0, 0, 0.46),
+      0 2px 6px rgba(0, 0, 0, 0.24),
+      inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
+      inset 0 -0.75px 0 rgba(0, 0, 0, 0.20);
+  }
+  .comment-popover-title {
+    color: rgba(245, 245, 247, 0.66);
+  }
+  .comment-popover-icon-btn {
+    color: rgba(245, 245, 247, 0.60);
+  }
+  .comment-popover-icon-btn:hover {
+    background: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+  }
+  .comment-popover-icon-btn.is-danger:hover {
+    background: rgba(255, 92, 82, 0.18);
+    color: #ff6b63;
+  }
+  .comment-popover-textarea {
+    background: rgba(22, 22, 26, 0.64);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: var(--text-primary);
+  }
+  .comment-popover-textarea:focus {
+    background: rgba(22, 22, 26, 0.82);
+    border-color: rgba(59, 147, 255, 0.60);
+    box-shadow: 0 0 0 2.5px rgba(59, 147, 255, 0.18);
+  }
+  .comment-popover-text-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .comment-popover-text-btn.is-danger {
+    color: #ff6b63;
+  }
 }

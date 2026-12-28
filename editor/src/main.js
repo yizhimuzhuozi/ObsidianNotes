@@ -10,6 +10,7 @@ import { markdownToHtml, docToMarkdown } from './markdown.js'
 import {
   EmojiSoftener,
   FoldableHeading,
+  BlockDragHandle,
   SimpleTable,
   SimpleTableRow,
   SimpleTableHeader,
@@ -19,6 +20,9 @@ import {
   createLinkMention,
   createLinkBookmark,
   createWikiLink,
+  CommentMark,
+  COMMENT_BUBBLE_SVG,
+  COMMENT_ADD_SVG,
   parseWikiLinkRaw,
   deliverLinkMeta,
   getCachedLinkMeta,
@@ -28,6 +32,7 @@ import {
 } from './extensions.js'
 
 window.__obsidianLocale = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+document.documentElement.lang = window.__obsidianLocale === 'zh' ? 'zh-CN' : 'en'
 
 let isLoadingExternal = false
 let saveTimer = null
@@ -201,6 +206,7 @@ const editor = new Editor({
     LinkMention,
     LinkBookmark,
     WikiLink,
+    CommentMark,
     TaskList,
     TaskItem.configure({
       nested: true,
@@ -217,6 +223,7 @@ const editor = new Editor({
       placeholder: () => tEditor('开始输入笔记，或输入 - [ ] 创建待办任务…', 'Start typing, or enter - [ ] for a task…'),
     }),
     EmojiSoftener,
+    BlockDragHandle,
   ],
   content: '<p></p>',
   autofocus: false,
@@ -242,6 +249,7 @@ const editor = new Editor({
     if (!transaction?.getMeta('preserveScroll')) {
       ensureCaretVisible(editor)
     }
+    scheduleUpdateSelectionCommentPill()
     requestAnimationFrame(updateScrollEdgeFades)
   },
   onTransaction({ editor }) {
@@ -916,6 +924,497 @@ linkPopoverEl.addEventListener('mouseleave', () => {
   scheduleHideLinkPopover(200)
 })
 
+// MARK: - Notion 风格划词蓝色注释（仅选区浮现添加按钮 + 悬停/点击高亮词查看编辑）
+
+const selectionCommentPillEl = document.createElement('button')
+selectionCommentPillEl.type = 'button'
+selectionCommentPillEl.id = 'selection-comment-pill'
+selectionCommentPillEl.className = 'selection-comment-pill hidden'
+document.body.appendChild(selectionCommentPillEl)
+
+const commentPopoverEl = document.createElement('div')
+commentPopoverEl.id = 'comment-popover'
+commentPopoverEl.className = 'comment-popover hidden'
+document.body.appendChild(commentPopoverEl)
+
+let activeCommentCtx = null
+let isEditingCommentPopover = false
+let commentHoverOpenTimer = null
+let commentHideTimer = null
+let selectionPillRAF = null
+let activeSelectionCommentRange = null
+
+function syncSelectionCommentPillLabel() {
+  selectionCommentPillEl.innerHTML = `${COMMENT_ADD_SVG}<span>${tEditor('注释', 'Comment')}</span>`
+  selectionCommentPillEl.title = tEditor('为选中文字添加注释 (⌘⇧M)', 'Add comment to selection (⌘⇧M)')
+}
+syncSelectionCommentPillLabel()
+
+function hideSelectionCommentPill() {
+  cancelAnimationFrame(selectionPillRAF)
+  activeSelectionCommentRange = null
+  selectionCommentPillEl.classList.add('hidden')
+  selectionCommentPillEl.classList.remove('visible')
+}
+
+function updateSelectionCommentPillNow() {
+  if (isLoadingExternal || isEditingCommentPopover || document.body.classList.contains('is-dragging-block')) {
+    hideSelectionCommentPill()
+    return
+  }
+  const { state } = editor
+  const { selection } = state
+  if (!selection || selection.empty || editor.isActive('codeBlock')) {
+    hideSelectionCommentPill()
+    return
+  }
+  const selectedText = state.doc.textBetween(selection.from, selection.to, ' ').trim()
+  if (!selectedText) {
+    hideSelectionCommentPill()
+    return
+  }
+
+  const domSel = window.getSelection()
+  if (!domSel || domSel.rangeCount === 0 || domSel.isCollapsed) {
+    hideSelectionCommentPill()
+    return
+  }
+  const range = domSel.getRangeAt(0)
+  const rect = range.getBoundingClientRect()
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    hideSelectionCommentPill()
+    return
+  }
+
+  activeSelectionCommentRange = { from: selection.from, to: selection.to }
+  selectionCommentPillEl.classList.remove('hidden')
+  const pillRect = selectionCommentPillEl.getBoundingClientRect()
+  const vw = window.innerWidth
+  const left = Math.max(12, Math.min(vw - pillRect.width - 12, rect.left + rect.width / 2 - pillRect.width / 2))
+  let top = rect.top - pillRect.height - 8
+  if (top < 54) {
+    top = rect.bottom + 8
+  }
+
+  selectionCommentPillEl.style.left = `${Math.round(left)}px`
+  selectionCommentPillEl.style.top = `${Math.round(top)}px`
+  requestAnimationFrame(() => {
+    selectionCommentPillEl.classList.add('visible')
+  })
+}
+
+function scheduleUpdateSelectionCommentPill() {
+  cancelAnimationFrame(selectionPillRAF)
+  selectionPillRAF = requestAnimationFrame(updateSelectionCommentPillNow)
+}
+
+selectionCommentPillEl.addEventListener('mousedown', (e) => {
+  e.preventDefault()
+  e.stopPropagation()
+})
+
+selectionCommentPillEl.addEventListener('click', (e) => {
+  e.preventDefault()
+  e.stopPropagation()
+  if (!activeSelectionCommentRange) return
+  const { from, to } = activeSelectionCommentRange
+  const existingComment = getCommentMarkAtRange(editor.state.doc, from, to)
+  const rect = selectionCommentPillEl.getBoundingClientRect()
+  hideSelectionCommentPill()
+  openCommentPopoverEditor({
+    from,
+    to,
+    comment: existingComment || '',
+    isEdit: Boolean(existingComment),
+    rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+  })
+})
+
+function clearCommentTimers() {
+  clearTimeout(commentHoverOpenTimer)
+  clearTimeout(commentHideTimer)
+}
+
+function hideCommentPopover() {
+  clearCommentTimers()
+  isEditingCommentPopover = false
+  activeCommentCtx = null
+  commentPopoverEl.classList.add('hidden')
+  commentPopoverEl.classList.remove('visible')
+}
+
+function scheduleHideCommentPopover(delay = 220) {
+  if (isEditingCommentPopover) return
+  clearTimeout(commentHoverOpenTimer)
+  clearTimeout(commentHideTimer)
+  commentHideTimer = setTimeout(() => {
+    if (!isEditingCommentPopover) hideCommentPopover()
+  }, delay)
+}
+
+function positionCommentPopover(anchorRect) {
+  commentPopoverEl.classList.remove('hidden')
+  const popRect = commentPopoverEl.getBoundingClientRect()
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const margin = 12
+
+  let left = anchorRect.left + (anchorRect.right - anchorRect.left) / 2 - popRect.width / 2
+  left = Math.max(margin, Math.min(vw - popRect.width - margin, left))
+
+  let top = anchorRect.bottom + 8
+  if (top + popRect.height > vh - 72) {
+    top = anchorRect.top - popRect.height - 8
+  }
+  if (top < 54) {
+    top = Math.min(vh - popRect.height - 16, Math.max(54, anchorRect.bottom + 8))
+  }
+
+  commentPopoverEl.style.left = `${Math.round(left)}px`
+  commentPopoverEl.style.top = `${Math.round(top)}px`
+  requestAnimationFrame(() => {
+    commentPopoverEl.classList.add('visible')
+  })
+}
+
+function getCommentMarkAtRange(doc, from, to) {
+  let found = ''
+  doc.nodesBetween(from, to, (node) => {
+    if (found || !node.isText) return
+    const m = node.marks?.find((mk) => mk.type.name === 'commentMark' && mk.attrs?.comment)
+    if (m) found = m.attrs.comment
+  })
+  return found
+}
+
+function findCommentMarkRangeInDoc(spanEl, commentText) {
+  const { state, view } = editor
+  try {
+    const pos = view.posAtDOM(spanEl, 0)
+    if (typeof pos === 'number') {
+      const $pos = state.doc.resolve(Math.min(Math.max(pos, 0), state.doc.content.size))
+      const parentStart = $pos.start()
+      const parent = $pos.parent
+      let offset = parentStart
+      for (let i = 0; i < parent.childCount; i++) {
+        const child = parent.child(i)
+        const cFrom = offset
+        const cTo = offset + child.nodeSize
+        const cm = child.marks?.find((m) => m.type.name === 'commentMark' && m.attrs?.comment === commentText)
+        if (cm && pos >= cFrom && pos <= cTo) {
+          let start = cFrom
+          let end = cTo
+          let prevIdx = i - 1
+          let backOffset = cFrom
+          while (prevIdx >= 0) {
+            const pChild = parent.child(prevIdx)
+            const pCm = pChild.marks?.find((m) => m.type.name === 'commentMark' && m.attrs?.comment === commentText)
+            if (!pCm) break
+            backOffset -= pChild.nodeSize
+            start = backOffset
+            prevIdx -= 1
+          }
+          let nextIdx = i + 1
+          let fwdOffset = cTo
+          while (nextIdx < parent.childCount) {
+            const nChild = parent.child(nextIdx)
+            const nCm = nChild.marks?.find((m) => m.type.name === 'commentMark' && m.attrs?.comment === commentText)
+            if (!nCm) break
+            fwdOffset += nChild.nodeSize
+            end = fwdOffset
+            nextIdx += 1
+          }
+          return { from: start, to: end }
+        }
+        offset = cTo
+      }
+    }
+  } catch {}
+  return null
+}
+
+function saveCommentChange(ctx, rawText) {
+  const cleaned = String(rawText || '')
+    .replace(/%%/g, '% %')
+    .replace(/\r?\n+/g, ' ')
+    .trim()
+  const { state, schema } = editor
+  const commentMarkType = schema.marks.commentMark
+  if (!commentMarkType) {
+    hideCommentPopover()
+    return
+  }
+
+  let from = typeof ctx.from === 'number' ? ctx.from : null
+  let to = typeof ctx.to === 'number' ? ctx.to : null
+  if ((from === null || to === null) && ctx.element) {
+    const found = findCommentMarkRangeInDoc(ctx.element, ctx.comment)
+    if (found) {
+      from = found.from
+      to = found.to
+    }
+  }
+  if (from === null || to === null || from >= to || from < 0 || to > state.doc.content.size) {
+    hideCommentPopover()
+    return
+  }
+
+  const savedScrollY = getScrollTop()
+  let tr = state.tr
+  tr.setMeta('preserveScroll', true)
+  tr = tr.removeMark(from, to, commentMarkType)
+  if (cleaned) {
+    tr = tr.addMark(from, to, commentMarkType.create({ comment: cleaned }))
+  }
+  editor.view.dispatch(tr)
+
+  if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+    setScrollTop(savedScrollY)
+  }
+  hideCommentPopover()
+  hideSelectionCommentPill()
+}
+
+function deleteCommentAt(ctx) {
+  saveCommentChange(ctx, '')
+}
+
+function renderCommentViewCard(ctx) {
+  isEditingCommentPopover = false
+  commentPopoverEl.innerHTML = ''
+
+  const header = document.createElement('div')
+  header.className = 'comment-popover-header'
+
+  const titleWrap = document.createElement('div')
+  titleWrap.className = 'comment-popover-title'
+  titleWrap.innerHTML = `${COMMENT_BUBBLE_SVG}<span>${tEditor('注释', 'Comment')}</span>`
+
+  const actions = document.createElement('div')
+  actions.className = 'comment-popover-actions'
+
+  const editBtn = document.createElement('button')
+  editBtn.type = 'button'
+  editBtn.className = 'comment-popover-icon-btn'
+  editBtn.title = tEditor('编辑注释', 'Edit comment')
+  editBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.4L13.6 4.6L5.4 12.8L2.5 13.5L3.2 10.6L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`
+  editBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
+  editBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    openCommentPopoverEditor({ ...ctx, isEdit: true })
+  })
+
+  const deleteBtn = document.createElement('button')
+  deleteBtn.type = 'button'
+  deleteBtn.className = 'comment-popover-icon-btn is-danger'
+  deleteBtn.title = tEditor('删除注释', 'Delete comment')
+  deleteBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.5H12.8M6.2 4.5V3.1C6.2 2.77 6.47 2.5 6.8 2.5H9.2C9.53 2.5 9.8 2.77 9.8 3.1V4.5M5 4.5L5.5 12.6C5.53 13.1 5.95 13.5 6.45 13.5H9.55C10.05 13.5 10.47 13.1 10.5 12.6L11 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  deleteBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
+  deleteBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    deleteCommentAt(ctx)
+  })
+
+  actions.appendChild(editBtn)
+  actions.appendChild(deleteBtn)
+  header.appendChild(titleWrap)
+  header.appendChild(actions)
+
+  const body = document.createElement('div')
+  body.className = 'comment-popover-body'
+  body.textContent = ctx.comment || ''
+  body.title = tEditor('点击编辑', 'Click to edit')
+  body.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    openCommentPopoverEditor({ ...ctx, isEdit: true })
+  })
+
+  commentPopoverEl.appendChild(header)
+  commentPopoverEl.appendChild(body)
+}
+
+function renderCommentEditorCard(ctx) {
+  clearCommentTimers()
+  hideSelectionCommentPill()
+  isEditingCommentPopover = true
+  commentPopoverEl.innerHTML = ''
+
+  const header = document.createElement('div')
+  header.className = 'comment-popover-header'
+
+  const titleWrap = document.createElement('div')
+  titleWrap.className = 'comment-popover-title'
+  titleWrap.innerHTML = `${COMMENT_BUBBLE_SVG}<span>${ctx.isEdit ? tEditor('编辑注释', 'Edit Comment') : tEditor('添加注释', 'Add Comment')}</span>`
+  header.appendChild(titleWrap)
+
+  const textarea = document.createElement('textarea')
+  textarea.className = 'comment-popover-textarea'
+  textarea.rows = 2
+  textarea.value = ctx.comment || ''
+  textarea.placeholder = tEditor('输入注释内容（写入 Obsidian ==文字==%% 注释 %%）…', 'Write a comment (saved as ==text==%% comment %%)…')
+
+  const autoResize = () => {
+    textarea.style.height = 'auto'
+    textarea.style.height = `${Math.min(140, Math.max(54, textarea.scrollHeight))}px`
+  }
+  textarea.addEventListener('input', autoResize)
+
+  const footer = document.createElement('div')
+  footer.className = 'comment-popover-footer'
+
+  if (ctx.isEdit) {
+    const deleteBtn = document.createElement('button')
+    deleteBtn.type = 'button'
+    deleteBtn.className = 'comment-popover-text-btn is-danger'
+    deleteBtn.textContent = tEditor('删除', 'Delete')
+    deleteBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
+    deleteBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      deleteCommentAt(ctx)
+    })
+    footer.appendChild(deleteBtn)
+  } else {
+    const hint = document.createElement('span')
+    hint.className = 'comment-popover-hint'
+    hint.textContent = tEditor('Enter 保存', 'Enter to save')
+    footer.appendChild(hint)
+  }
+
+  const rightBtns = document.createElement('div')
+  rightBtns.className = 'comment-popover-footer-right'
+
+  const cancelBtn = document.createElement('button')
+  cancelBtn.type = 'button'
+  cancelBtn.className = 'comment-popover-text-btn'
+  cancelBtn.textContent = tEditor('取消', 'Cancel')
+  cancelBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
+  cancelBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    hideCommentPopover()
+  })
+
+  const saveBtn = document.createElement('button')
+  saveBtn.type = 'button'
+  saveBtn.className = 'comment-popover-primary-btn'
+  saveBtn.textContent = tEditor('保存', 'Save')
+  saveBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
+  saveBtn.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    saveCommentChange(ctx, textarea.value)
+  })
+
+  rightBtns.appendChild(cancelBtn)
+  rightBtns.appendChild(saveBtn)
+  footer.appendChild(rightBtns)
+
+  textarea.addEventListener('keydown', (e) => {
+    e.stopPropagation()
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      hideCommentPopover()
+    } else if (e.key === 'Enter' && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      saveCommentChange(ctx, textarea.value)
+    }
+  })
+
+  commentPopoverEl.appendChild(header)
+  commentPopoverEl.appendChild(textarea)
+  commentPopoverEl.appendChild(footer)
+
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (rect) {
+    positionCommentPopover(rect)
+  }
+
+  requestAnimationFrame(() => {
+    autoResize()
+    textarea.focus()
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+  })
+}
+
+function scheduleShowCommentPopover(ctx) {
+  if (isEditingCommentPopover) return
+  hideLinkPopover()
+  clearTimeout(commentHideTimer)
+  clearTimeout(commentHoverOpenTimer)
+  if (activeCommentCtx && activeCommentCtx.element === ctx.element && !isEditingCommentPopover) {
+    return
+  }
+  commentHoverOpenTimer = setTimeout(() => {
+    if (isEditingCommentPopover) return
+    activeCommentCtx = ctx
+    renderCommentViewCard(ctx)
+    const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+    if (rect) positionCommentPopover(rect)
+  }, 130)
+}
+
+function openCommentPopoverEditor(ctx) {
+  hideLinkPopover()
+  activeCommentCtx = ctx
+  renderCommentEditorCard(ctx)
+}
+
+function triggerCommentForCurrentLine() {
+  const { state, view } = editor
+  const { selection } = state
+
+  // 1. 若已框选文字，直接给选中文字添加/编辑注释
+  if (!selection.empty) {
+    const existing = getCommentMarkAtRange(state.doc, selection.from, selection.to)
+    const coords = view.coordsAtPos(selection.from)
+    openCommentPopoverEditor({
+      from: selection.from,
+      to: selection.to,
+      comment: existing || '',
+      isEdit: Boolean(existing),
+      rect: { left: coords.left, right: coords.right, top: coords.top, bottom: coords.bottom },
+    })
+    return
+  }
+
+  // 2. 光标未选区时，若位于已有注释词内则编辑它，否则自动注释当前整行
+  const { $from } = selection
+  for (let d = $from.depth; d >= 1; d--) {
+    const node = $from.node(d)
+    if (node.type.name === 'paragraph' || node.type.name === 'heading') {
+      const start = $from.start(d)
+      let end = $from.end(d)
+      const parentText = node.textContent || ''
+      const doneMatch = parentText.match(/\s*✅\s*\d{4}-\d{2}-\d{2}\s*$/)
+      if (doneMatch) {
+        end = Math.max(start, end - doneMatch[0].length)
+      }
+      if (end <= start) return
+      const existing = getCommentMarkAtRange(state.doc, start, end)
+      const coords = view.coordsAtPos(Math.min($from.pos, state.doc.content.size))
+      openCommentPopoverEditor({
+        from: start,
+        to: end,
+        comment: existing || '',
+        isEdit: Boolean(existing),
+        rect: { left: coords.left, right: coords.right, top: coords.top, bottom: coords.bottom },
+      })
+      return
+    }
+  }
+}
+
+commentPopoverEl.addEventListener('mouseenter', () => {
+  clearTimeout(commentHideTimer)
+})
+commentPopoverEl.addEventListener('mouseleave', () => {
+  scheduleHideCommentPopover(220)
+})
+
 // 监听普通链接 <a>、提及、书签的悬停，丝滑唤出模式切换浮条
 const editorRootEl = document.getElementById('editor-root')
 
@@ -938,11 +1437,32 @@ editorRootEl?.addEventListener('mouseover', (e) => {
     }
     return
   }
+
+  const commentSpan = el?.closest?.('.notion-comment-mark')
+  if (commentSpan && commentSpan.closest('.ProseMirror')) {
+    const comment = commentSpan.getAttribute('data-comment') || ''
+    if (comment) {
+      const found = findCommentMarkRangeInDoc(commentSpan, comment)
+      scheduleShowCommentPopover({
+        from: found?.from,
+        to: found?.to,
+        comment,
+        element: commentSpan,
+      })
+    }
+  }
 })
 
 editorRootEl?.addEventListener('mouseout', (e) => {
   const rawTarget = e.target
   const el = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement
+  const commentSpan = el?.closest?.('.notion-comment-mark')
+  if (commentSpan) {
+    const related = e.relatedTarget
+    if (!(related instanceof Element && (commentSpan.contains(related) || commentPopoverEl.contains(related)))) {
+      scheduleHideCommentPopover(240)
+    }
+  }
   const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card, .obsidian-wiki-link')
   if (!interactive) return
   const related = e.relatedTarget
@@ -952,8 +1472,14 @@ editorRootEl?.addEventListener('mouseout', (e) => {
   scheduleHideLinkPopover(240)
 })
 
+editorRootEl?.addEventListener('mouseup', () => {
+  scheduleUpdateSelectionCommentPill()
+})
+
 const onViewportScroll = () => {
   if (activePopoverCtx) hideLinkPopover()
+  if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
+  hideSelectionCommentPill()
   updateScrollEdgeFades()
 }
 scrollViewportEl?.addEventListener('scroll', onViewportScroll, { passive: true })
@@ -1027,6 +1553,7 @@ document.addEventListener('keydown', (e) => {
     if (e.code === 'Digit0') { e.preventDefault(); editor.chain().focus().setParagraph().run(); return }
   }
   if (meta && shift && !alt) {
+    if (e.code === 'KeyM') { e.preventDefault(); triggerCommentForCurrentLine(); return }
     if (e.code === 'KeyL') { e.preventDefault(); editor.chain().focus().toggleTaskList().run(); return }
     if (e.code === 'KeyX') { e.preventDefault(); editor.chain().focus().toggleStrike().run(); return }
     if (e.code === 'Digit8') { e.preventDefault(); editor.chain().focus().toggleBulletList().run(); return }
@@ -1049,6 +1576,9 @@ let linkMouseDownPos = null
 editorRootEl?.addEventListener('mousedown', (e) => {
   if (activePopoverCtx && !(e.target instanceof Element && linkPopoverEl.contains(e.target))) {
     hideLinkPopover()
+  }
+  if (activeCommentCtx && !(e.target instanceof Element && commentPopoverEl.contains(e.target))) {
+    hideCommentPopover()
   }
   if (e.button === 0) {
     linkMouseDownPos = { x: e.clientX, y: e.clientY }
@@ -1074,6 +1604,22 @@ editorRootEl?.addEventListener('click', (e) => {
     e.preventDefault()
     e.stopPropagation()
     postToSwift({ type: 'openLink', url: href })
+    return
+  }
+
+  const commentSpan = el?.closest?.('.notion-comment-mark')
+  if (commentSpan && commentSpan.closest('.ProseMirror')) {
+    const comment = commentSpan.getAttribute('data-comment') || ''
+    if (comment) {
+      const found = findCommentMarkRangeInDoc(commentSpan, comment)
+      openCommentPopoverEditor({
+        from: found?.from,
+        to: found?.to,
+        comment,
+        isEdit: true,
+        element: commentSpan,
+      })
+    }
   }
 }, true)
 
@@ -1131,6 +1677,8 @@ window.ObsidianEditor = {
     window.__obsidianExternalLoading = true
     clearTimeout(saveTimer)
     hideLinkPopover()
+    hideCommentPopover()
+    hideSelectionCommentPill()
     try {
       currentNoteTitle = noteTitle || ''
       const html = markdownToHtml(markdown || '')
@@ -1170,8 +1718,55 @@ window.ObsidianEditor = {
     requestAnimationFrame(updateScrollEdgeFades)
   },
 
+  setHideCompletedTasks(hidden) {
+    document.body.classList.toggle('hide-completed-tasks', Boolean(hidden))
+    requestAnimationFrame(updateScrollEdgeFades)
+  },
+
+  autoSpaceCJK() {
+    const { state } = editor
+    const replacements = []
+    const urlPattern = /https?:\/\/[^\s]+/gi
+
+    const addSpacing = (text) => {
+      const protectedTokens = []
+      const masked = text.replace(urlPattern, (m) => {
+        const key = `\uE000URL${protectedTokens.length}\uE001`
+        protectedTokens.push(m)
+        return key
+      })
+      let result = masked
+        .replace(/([\u4e00-\u9fff])([A-Za-z0-9])/g, '$1 $2')
+        .replace(/([A-Za-z0-9])([\u4e00-\u9fff])/g, '$1 $2')
+      result = result.replace(/\uE000URL(\d+)\uE001/g, (_, idx) => protectedTokens[Number(idx)] || '')
+      return result
+    }
+
+    state.doc.descendants((node, pos) => {
+      if (node.type.name === 'codeBlock') return false
+      if (!node.isText || !node.text) return
+      const hasSkipMark = node.marks?.some((m) => m.type.name === 'code' || m.type.name === 'link')
+      if (hasSkipMark) return
+      const next = addSpacing(node.text)
+      if (next !== node.text) {
+        replacements.push({ from: pos, to: pos + node.text.length, text: next })
+      }
+    })
+
+    if (replacements.length === 0) return false
+    const tr = state.tr
+    for (let i = replacements.length - 1; i >= 0; i--) {
+      const item = replacements[i]
+      tr.insertText(item.text, item.from, item.to)
+    }
+    editor.view.dispatch(tr)
+    editor.commands.focus()
+    return true
+  },
+
   setLocale(lang) {
     window.__obsidianLocale = String(lang || '').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    document.documentElement.lang = window.__obsidianLocale === 'zh' ? 'zh-CN' : 'en'
     if (headerFoldBtnEl) {
       headerFoldBtnEl.title = tEditor('折叠 / 展开全部内容', 'Collapse / expand all content')
     }
@@ -1186,6 +1781,12 @@ window.ObsidianEditor = {
     document.querySelectorAll('.raycast-code-copy-btn').forEach((el) => {
       el.title = tEditor('复制代码', 'Copy code')
     })
+    document.querySelectorAll('.block-drag-handle').forEach((el) => {
+      const label = tEditor('拖动以移动位置', 'Drag to move')
+      el.title = label
+      el.setAttribute('aria-label', label)
+    })
+    syncSelectionCommentPillLabel()
     refreshCodeBlockLocaleLabels()
     const tr = editor.view.state.tr
     tr.setMeta('preserveScroll', true)
@@ -1266,6 +1867,9 @@ window.ObsidianEditor = {
         break
       case 'hr':
         chain.setHorizontalRule().run()
+        break
+      case 'autoSpace':
+        window.ObsidianEditor.autoSpaceCJK()
         break
       case 'undo':
         chain.undo().run()

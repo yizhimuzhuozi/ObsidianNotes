@@ -16,6 +16,8 @@ final class WebEditorController: ObservableObject {
     private var lastLoadedContent: (String, String?)?
     private var pendingFontScale: Double?
     private var lastFontScale: Double = 1.0
+    private var pendingHideCompleted: Bool?
+    private var lastHideCompleted: Bool = false
 
     /// 当前正在编辑笔记所在的基准目录（用于解析 Obsidian 相对路径图片）
     var baseDirectoryProvider: (() -> URL?)?
@@ -47,6 +49,16 @@ final class WebEditorController: ObservableObject {
         }
         pendingFontScale = nil
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setFontScale", args: [scale])
+    }
+
+    func setHideCompletedTasks(_ hidden: Bool) {
+        lastHideCompleted = hidden
+        if !isReady || webView == nil {
+            pendingHideCompleted = hidden
+            return
+        }
+        pendingHideCompleted = nil
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setHideCompletedTasks", args: [hidden])
     }
 
     func setLocale(_ languageCode: String) {
@@ -94,6 +106,9 @@ final class WebEditorController: ObservableObject {
         let scaleToApply = pendingFontScale ?? lastFontScale
         pendingFontScale = nil
         setFontScale(scaleToApply)
+        let hideToApply = pendingHideCompleted ?? lastHideCompleted
+        pendingHideCompleted = nil
+        setHideCompletedTasks(hideToApply)
         if let content = pendingMarkdown ?? lastLoadedContent {
             pendingMarkdown = nil
             loadMarkdown(content.0, title: content.1)

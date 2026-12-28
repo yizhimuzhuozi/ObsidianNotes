@@ -17,14 +17,25 @@ struct CalendarTaskItem: Identifiable, Hashable {
     let sourceTitle: String
 }
 
+struct CalendarNoteItem: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let preview: String
+    let sourceURL: URL
+    let activityDate: Date
+    let isCreatedToday: Bool
+}
+
 struct DayTaskSummary {
     var added: [CalendarTaskItem] = []
     var completed: [CalendarTaskItem] = []
     var due: [CalendarTaskItem] = []
+    var notes: [CalendarNoteItem] = []
 
     var hasAddedOrDue: Bool { !added.isEmpty || !due.isEmpty }
     var hasCompleted: Bool { !completed.isEmpty }
-    var hasAny: Bool { hasAddedOrDue || hasCompleted }
+    var hasNotes: Bool { !notes.isEmpty }
+    var hasAny: Bool { hasAddedOrDue || hasCompleted || hasNotes }
 
     var allItems: [CalendarTaskItem] {
         completed + added + due
@@ -86,6 +97,9 @@ final class CalendarStatsEngine {
         for fileURL in urlsToScan {
             guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
             let title = fileURL.deletingPathExtension().lastPathComponent
+            let resourceValues = try? fileURL.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+            let creationDate = resourceValues?.creationDate
+            let modificationDate = resourceValues?.contentModificationDate ?? creationDate ?? Date.distantPast
 
             var fileDateKey: String?
             let nsTitle = title as NSString
@@ -98,6 +112,37 @@ final class CalendarStatsEngine {
                 let mo = nsTitle.substring(with: m.range(at: 2))
                 let d = nsTitle.substring(with: m.range(at: 3))
                 fileDateKey = "\(y)-\(mo)-\(d)"
+            }
+
+            // 收集当天记录的笔记（文件名日期 + 创建日期 + 修改日期，同天自动去重）
+            let notePreview = Self.extractNotePreview(raw)
+            var noteDateKeys: [(key: String, date: Date, isCreated: Bool)] = []
+            var seenNoteKeys: Set<String> = []
+            if let fileDateKey, seenNoteKeys.insert(fileDateKey).inserted {
+                noteDateKeys.append((fileDateKey, modificationDate, true))
+            }
+            if let creationDate {
+                let cKey = Self.dateKey(from: creationDate)
+                if seenNoteKeys.insert(cKey).inserted {
+                    noteDateKeys.append((cKey, creationDate, true))
+                }
+            }
+            if let modDate = resourceValues?.contentModificationDate {
+                let mKey = Self.dateKey(from: modDate)
+                if seenNoteKeys.insert(mKey).inserted {
+                    noteDateKeys.append((mKey, modDate, false))
+                }
+            }
+            for entry in noteDateKeys {
+                let noteItem = CalendarNoteItem(
+                    id: "\(entry.key)|\(fileURL.path)",
+                    title: title,
+                    preview: notePreview,
+                    sourceURL: fileURL,
+                    activityDate: entry.date,
+                    isCreatedToday: entry.isCreated
+                )
+                result[entry.key, default: DayTaskSummary()].notes.append(noteItem)
             }
 
             let lines = raw.components(separatedBy: .newlines)
@@ -219,7 +264,39 @@ final class CalendarStatsEngine {
             }
         }
 
+        // 每日笔记按最近活动时间倒序排列
+        for key in result.keys {
+            result[key]?.notes.sort { $0.activityDate > $1.activityDate }
+        }
+
         return result
+    }
+
+    static func extractNotePreview(_ raw: String) -> String {
+        var body = raw
+        if body.hasPrefix("---") {
+            let lines = body.components(separatedBy: .newlines)
+            if lines.count > 2,
+               let closeIdx = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) {
+                body = lines[(closeIdx + 1)...].joined(separator: "\n")
+            }
+        }
+        for line in body.components(separatedBy: .newlines) {
+            var trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "---" || trimmed.hasPrefix("```") { continue }
+            // 跳过纯图片行
+            if trimmed.hasPrefix("![") || trimmed.hasPrefix("![[") { continue }
+            trimmed = trimmed.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+            trimmed = trimmed.replacingOccurrences(of: #"^[-*]\s+\[[ xX]\]\s+"#, with: "", options: .regularExpression)
+            trimmed = trimmed.replacingOccurrences(of: #"^[-*>\d.]+\s+"#, with: "", options: .regularExpression)
+            trimmed = trimmed.replacingOccurrences(of: #"==([^=\n]+?)=="#, with: "$1", options: .regularExpression)
+            trimmed = trimmed.replacingOccurrences(of: #"%%[\s\S]+?%%"#, with: "", options: .regularExpression)
+            trimmed = Self.cleanTaskText(trimmed)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return ""
     }
 
     static func dateKey(from date: Date) -> String {

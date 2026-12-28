@@ -8,7 +8,7 @@
 
 <p><b>给 Mac 用的本地悬浮笔记本与待办工具，直接读写你的 Obsidian <code>.md</code> 文件。</b></p>
 
-<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.6.9-6E56CF?style=flat" alt="v0.6.9" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
+<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.7.2-6E56CF?style=flat" alt="v0.7.2" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
 
 <p align="center">
   <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><img src="assets/download-banner-zh.png" alt="下载 macOS 版 Obsidian Notes Universal" width="420" /></a>
@@ -103,7 +103,7 @@
 | **界面语言** | 自动跟随系统切换 **简体中文 / English**，也可在 `⌘K` 或菜单栏右键随时切换 |
 
 ### 直接安装（推荐）
-1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.6.9-macOS-Universal.dmg` 并双击打开。
+1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.7.2-macOS-Universal.dmg` 并双击打开。
 2. 在弹出的安装窗口中，把左侧的 `ObsidianNotes.app` 拖进右侧的「应用程序（Applications）」文件夹。
 3. 首次打开若提示无法验证开发者，在终端运行一次 `xattr -cr /Applications/ObsidianNotes.app`。
 4. 启动后跟着 **3 步首次引导** 选好你的 Obsidian 文件夹、钉上常用笔记就能直接用（以后随时可在 `⌘K` 或菜单栏右键重新打开引导）。
@@ -146,32 +146,54 @@ cd ObsidianNotes
 | `⇧ ⌘ O` | 直接在 Obsidian 里打开当前笔记 |
 | `⌥ ⌘ R` | 在访达（Finder）里定位当前 `.md` 原文件 |
 | `⇧ ⌘ L` | 插入 / 切换待办 `- [ ]` |
+| `⇧ ⌘ M` | 为选中文字或当前行添加 / 编辑划词注释 |
 | `⌥ ⌘ 1 / 2 / 3` | 一级 / 二级 / 三级标题 |
 | `⌘ W` | 隐藏窗口到后台 |
 
 ---
 
+## 更新日志（v0.7.2）
+
+> 完整历史记录见 [CHANGELOG.md](./CHANGELOG.md)
+
+### 新增功能
+- **Notion 风格划词注释**：选中文字浮现 Liquid Glass「注释」胶囊（也支持 `⇧⌘M`），悬停/点击查看编辑；底层兼容 Obsidian 原生 `==文字==%% 注释 %%` 语法。
+- **行级拖拽排序手柄**：悬停任意块或待办项左侧浮现 6 点手柄，支持自由拖拽排序、列表自动合并/拆分与折叠标题整组移动。
+- **一键隐藏 / 显示已完成任务**：在 `⌘K` 命令面板中可一键切换是否隐藏已完成待办。
+- **已完成任务行尾日期折为极简小绿点**：视觉上将 `✅ YYYY-MM-DD` 简化为行尾悬挂小绿点，悬停显示具体完成日期（不改原 `.md` 文件）。
+- **顶部日历展示当日笔记记录**：日历新增「笔记」筛选胶囊与橙色小圆点，汇总当天创建或修改的笔记与正文摘要，点击直达。
+- **中英文混排优化**：支持 `Allo` 英文字体与 `PingFang SC` 字重对齐，并在 `⌘K` 新增「中英文自动加空格」一键排版。
+
+### Bug 修复与优化
+- 修复 `⌘K` 命令面板与 `⌘P` 笔记列表使用键盘上下键导航时不自动跟随滚动的问题。
+- 修复勾选待办自动追加完成日期时错误继承行尾链接/粗体格式的问题。
+- 修复已完成任务行尾完成日期独自掉到下一行开头以及悬停闪烁的问题。
+- 修复跨行选中文本时出现多余整行空白蓝条的问题，选区更紧凑清晰。
+- 优化日历顶部日期与统计胶囊在窄窗口下的排版防挤压。
+
+---
+
 ## 更新计划
 
-目前只是第一个版本，接下来还会持续更新。下面是我自己清单里排好的计划，如果你遇到了 Bug 或者有想要的小功能，欢迎直接提 [Issue](https://github.com/yizhimuzhuozi/ObsidianNotes/issues)：
+目前仍在持续高频更新中。如果你遇到了 Bug 或者有想要的小功能，欢迎直接提 [Issue](https://github.com/yizhimuzhuozi/ObsidianNotes/issues)：
 
 ### 已完成
 - [x] 链接简化 & 链接卡片（类似 Notion）
 - [x] 折叠后的三角默认隐藏，悬停才显示
 - [x] 修复回车和方向键到页面底端不自动跟随滚动的问题
+- [x] 一键隐藏已完成的任务
+- [x] 支持拖拽调整任务与内容顺序
+- [x] 尝试引入 Allo 等英文字体，支持中英文混排自动加空格
+- [x] 划词 / 选段添加注释（悬停或点击高亮文字查看编辑，兼容 Obsidian `==文字==%% 注释 %%`）
+- [x] 已完成任务支持隐藏行尾 `✅ 日期`，改为和日历同款小绿点（鼠标移上去才显示日期）
 
 ### 计划中
-- [ ] 一键隐藏已完成的任务
 - [ ] 重做一套更精致的 App 图标
 - [ ] 输入 `@` 快速插入日期和双链
 - [ ] 输入 `/` 呼出类似 Notion 的斜杠命令菜单
 - [ ] 液态玻璃视觉效果继续优化
 - [ ] 在设置里支持每天自动新建日期 Markdown
-- [ ] 支持拖拽调整任务与内容顺序
-- [ ] 尝试引入 Allo 等英文字体，支持中英文混排自动加空格
 - [ ] 添加类似 Notion 的小折叠块（Toggle）
-- [ ] 划词 / 选段添加注释（句尾显示小蓝点，鼠标移过去或点击时展开）
-- [ ] 已完成任务支持隐藏行尾 `✅ 日期`，改为和日历同款小绿点（鼠标移上去才显示日期）
 
 ### 以后再说
 - [ ] Mac 桌面小组件

@@ -849,6 +849,12 @@ struct NoteView: View {
         .onChange(of: store.fontScale) { _, newScale in
             editorController.setFontScale(newScale.factor)
         }
+        .onChange(of: store.hideCompletedTasks) { _, hidden in
+            editorController.setHideCompletedTasks(hidden)
+        }
+        .onAppear {
+            editorController.setHideCompletedTasks(store.hideCompletedTasks)
+        }
         .onChange(of: store.language) { _, _ in
             editorController.setLocale(L10n.languageCode)
         }
@@ -1897,6 +1903,7 @@ private struct CommandPalettePanel: View {
 
     @StateObject private var query = LocalState("")
     @StateObject private var selectedIndex = LocalState(0)
+    @StateObject private var keyboardNavTick = LocalState(0)
     @StateObject private var recording = LocalState(false)
 
     private var allActions: [CommandActionItem] {
@@ -1997,6 +2004,31 @@ private struct CommandPalettePanel: View {
                     group: 2
                 ) {
                     session.editorController.execCommand("taskList")
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "toggle-hide-completed",
+                    icon: store.hideCompletedTasks ? "eye" : "eye.slash",
+                    title: store.hideCompletedTasks
+                        ? L10n.t("显示已完成的任务", "Show Completed Tasks")
+                        : L10n.t("隐藏已完成的任务", "Hide Completed Tasks"),
+                    keywords: "hide show completed done task 隐藏 显示 完成 任务",
+                    keys: [],
+                    group: 2
+                ) {
+                    store.hideCompletedTasks.toggle()
+                    session.editorController.setHideCompletedTasks(store.hideCompletedTasks)
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "auto-space-cjk",
+                    icon: "text.alignleft",
+                    title: L10n.t("中英文自动加空格", "Auto-Space CJK & Latin"),
+                    keywords: "space cjk typography format 空格 排版 中英文",
+                    keys: [],
+                    group: 2
+                ) {
+                    session.editorController.execCommand("autoSpace")
                     onDismiss()
                 },
                 CommandActionItem(
@@ -2142,10 +2174,12 @@ private struct CommandPalettePanel: View {
                         onMoveUp: {
                             guard !filteredActions.isEmpty else { return }
                             selectedIndex.value = max(0, selectedIndex.value - 1)
+                            keyboardNavTick.value += 1
                         },
                         onMoveDown: {
                             guard !filteredActions.isEmpty else { return }
                             selectedIndex.value = min(filteredActions.count - 1, selectedIndex.value + 1)
+                            keyboardNavTick.value += 1
                         },
                         onSubmit: {
                             let idx = min(max(0, selectedIndex.value), max(0, filteredActions.count - 1))
@@ -2163,28 +2197,41 @@ private struct CommandPalettePanel: View {
                 Divider()
                     .opacity(0.45)
 
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 2) {
-                        ForEach(Array(filteredActions.enumerated()), id: \.element.id) { idx, item in
-                            if idx > 0 && filteredActions[idx - 1].group != item.group {
-                                Divider()
-                                    .opacity(0.42)
-                                    .padding(.vertical, 5)
-                                    .padding(.horizontal, 10)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 2) {
+                            ForEach(Array(filteredActions.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 && filteredActions[idx - 1].group != item.group {
+                                    Divider()
+                                        .opacity(0.42)
+                                        .padding(.vertical, 5)
+                                        .padding(.horizontal, 10)
+                                }
+                                CommandPaletteRow(
+                                    icon: item.icon,
+                                    title: item.title,
+                                    keys: item.keys,
+                                    isHighlighted: idx == selectedIndex.value,
+                                    onHover: { selectedIndex.value = idx },
+                                    action: item.action
+                                )
+                                .id(item.id)
                             }
-                            CommandPaletteRow(
-                                icon: item.icon,
-                                title: item.title,
-                                keys: item.keys,
-                                isHighlighted: idx == selectedIndex.value,
-                                onHover: { selectedIndex.value = idx },
-                                action: item.action
-                            )
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 356)
+                    .onChange(of: keyboardNavTick.value) { _, _ in
+                        let idx = selectedIndex.value
+                        guard filteredActions.indices.contains(idx) else { return }
+                        let targetID = filteredActions[idx].id
+                        DispatchQueue.main.async {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                proxy.scrollTo(targetID, anchor: .center)
+                            }
                         }
                     }
-                    .padding(8)
                 }
-                .frame(maxHeight: 356)
 
                 Divider()
                     .opacity(0.45)
@@ -2305,6 +2352,7 @@ private struct PinnedNotesPanel: View {
     let onDismiss: () -> Void
     @StateObject private var search = LocalState("")
     @StateObject private var selectedIndex = LocalState(0)
+    @StateObject private var keyboardNavTick = LocalState(0)
     @StateObject private var folderNotesState = LocalState<[FolderNoteItem]>([])
     @StateObject private var pinnedMetaCache = LocalState<[UUID: (charCount: Int, relativeTime: String)]>([:])
 
@@ -2388,10 +2436,12 @@ private struct PinnedNotesPanel: View {
                         onMoveUp: {
                             guard !entries.isEmpty else { return }
                             selectedIndex.value = max(0, selectedIndex.value - 1)
+                            keyboardNavTick.value += 1
                         },
                         onMoveDown: {
                             guard !entries.isEmpty else { return }
                             selectedIndex.value = min(entries.count - 1, selectedIndex.value + 1)
+                            keyboardNavTick.value += 1
                         },
                         onSubmit: {
                             let idx = min(max(0, selectedIndex.value), max(0, entries.count - 1))
@@ -2434,134 +2484,120 @@ private struct PinnedNotesPanel: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 26)
                 } else {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            if !pinnedNotes.isEmpty {
-                                Text(L10n.t("已置顶", "Pinned"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.top, 8)
-                                    .padding(.bottom, 4)
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                    if idx == 0 && pCount > 0 {
+                                        Text(L10n.t("已置顶", "Pinned"))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.top, 8)
+                                            .padding(.bottom, 4)
+                                    }
 
-                                ForEach(Array(pinnedNotes.enumerated()), id: \.element.id) { idx, note in
-                                    PinnedNoteRow(
-                                        note: note,
-                                        meta: pinnedMetaCache.value[note.id],
-                                        isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
-                                        isHighlighted: idx == selectedIndex.value,
-                                        onHover: { selectedIndex.value = idx },
-                                        onSelect: {
-                                            session.selectNote(note)
-                                            onDismiss()
-                                        },
-                                        onTogglePinTop: { store.togglePinTop(note) },
-                                        onOpenNewWindow: {
-                                            session.onOpenInNewWindow?(note)
-                                            onDismiss()
-                                        },
-                                        onMoveUp: { store.moveUp(note) },
-                                        onMoveDown: { store.moveDown(note) },
-                                        onRemove: {
-                                            store.remove(note)
-                                            reloadFolderNotes()
+                                    if idx == pCount && rCount > 0 {
+                                        if pCount > 0 {
+                                            Divider()
+                                                .opacity(0.45)
+                                                .padding(.vertical, 6)
+                                                .padding(.horizontal, 10)
                                         }
-                                    )
-                                }
-                            }
+                                        Text(L10n.t("已固定", "Saved"))
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.top, pCount == 0 ? 8 : 2)
+                                            .padding(.bottom, 4)
+                                    }
 
-                            if !pinnedNotes.isEmpty && !regularPinnedNotes.isEmpty {
-                                Divider()
-                                    .opacity(0.45)
-                                    .padding(.vertical, 6)
-                                    .padding(.horizontal, 10)
-                            }
-
-                            if !regularPinnedNotes.isEmpty {
-                                Text(L10n.t("已固定", "Saved"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.top, pinnedNotes.isEmpty ? 8 : 2)
-                                    .padding(.bottom, 4)
-
-                                ForEach(Array(regularPinnedNotes.enumerated()), id: \.element.id) { offset, note in
-                                    let globalIdx = pCount + offset
-                                    PinnedNoteRow(
-                                        note: note,
-                                        meta: pinnedMetaCache.value[note.id],
-                                        isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
-                                        isHighlighted: globalIdx == selectedIndex.value,
-                                        onHover: { selectedIndex.value = globalIdx },
-                                        onSelect: {
-                                            session.selectNote(note)
-                                            onDismiss()
-                                        },
-                                        onTogglePinTop: { store.togglePinTop(note) },
-                                        onOpenNewWindow: {
-                                            session.onOpenInNewWindow?(note)
-                                            onDismiss()
-                                        },
-                                        onMoveUp: { store.moveUp(note) },
-                                        onMoveDown: { store.moveDown(note) },
-                                        onRemove: {
-                                            store.remove(note)
-                                            reloadFolderNotes()
+                                    if idx == pCount + rCount && !filteredFolderNotes.isEmpty {
+                                        if pCount > 0 || rCount > 0 {
+                                            Divider()
+                                                .opacity(0.45)
+                                                .padding(.vertical, 6)
+                                                .padding(.horizontal, 10)
                                         }
-                                    )
-                                }
-                            }
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "folder")
+                                                .font(.system(size: 10.5, weight: .medium))
+                                            Text(L10n.t("\(store.newNoteDirectoryName) 文件夹（\(filteredFolderNotes.count)）", "\(store.newNoteDirectoryName) (\(filteredFolderNotes.count))"))
+                                                .font(.system(size: 11.5, weight: .medium))
+                                        }
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.top, (pCount == 0 && rCount == 0) ? 8 : 2)
+                                        .padding(.bottom, 4)
+                                    }
 
-                            if (!pinnedNotes.isEmpty || !regularPinnedNotes.isEmpty) && !filteredFolderNotes.isEmpty {
-                                Divider()
-                                    .opacity(0.45)
-                                    .padding(.vertical, 6)
-                                    .padding(.horizontal, 10)
-                            }
-
-                            if !filteredFolderNotes.isEmpty {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "folder")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                    Text(L10n.t("\(store.newNoteDirectoryName) 文件夹（\(filteredFolderNotes.count)）", "\(store.newNoteDirectoryName) (\(filteredFolderNotes.count))"))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.top, (pinnedNotes.isEmpty && regularPinnedNotes.isEmpty) ? 8 : 2)
-                                .padding(.bottom, 4)
-
-                                ForEach(Array(filteredFolderNotes.enumerated()), id: \.element.id) { offset, item in
-                                    let globalIdx = pCount + rCount + offset
-                                    FolderNoteRow(
-                                        item: item,
-                                        isCurrent: currentNotePath == item.url.standardizedFileURL.path,
-                                        isHighlighted: globalIdx == selectedIndex.value,
-                                        onHover: { selectedIndex.value = globalIdx },
-                                        onSelect: {
-                                            openEntry(.folder(item))
-                                        },
-                                        onPinToTop: {
-                                            let added = store.addFiles(urls: [item.url])
-                                            if let first = added.first, !first.pinnedToTop {
-                                                store.togglePinTop(first)
+                                    switch entry {
+                                    case .pinned(let note):
+                                        PinnedNoteRow(
+                                            note: note,
+                                            meta: pinnedMetaCache.value[note.id],
+                                            isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
+                                            isHighlighted: idx == selectedIndex.value,
+                                            onHover: { selectedIndex.value = idx },
+                                            onSelect: {
+                                                session.selectNote(note)
+                                                onDismiss()
+                                            },
+                                            onTogglePinTop: { store.togglePinTop(note) },
+                                            onOpenNewWindow: {
+                                                session.onOpenInNewWindow?(note)
+                                                onDismiss()
+                                            },
+                                            onMoveUp: { store.moveUp(note) },
+                                            onMoveDown: { store.moveDown(note) },
+                                            onRemove: {
+                                                store.remove(note)
+                                                reloadFolderNotes()
                                             }
-                                            reloadFolderNotes()
-                                        },
-                                        onOpenNewWindow: {
-                                            let target = PinnedNote(url: item.url, isPinnedTop: false)
-                                            session.onOpenInNewWindow?(target)
-                                            onDismiss()
-                                        }
-                                    )
+                                        )
+                                        .id(entry.id)
+                                    case .folder(let item):
+                                        FolderNoteRow(
+                                            item: item,
+                                            isCurrent: currentNotePath == item.url.standardizedFileURL.path,
+                                            isHighlighted: idx == selectedIndex.value,
+                                            onHover: { selectedIndex.value = idx },
+                                            onSelect: {
+                                                openEntry(.folder(item))
+                                            },
+                                            onPinToTop: {
+                                                let added = store.addFiles(urls: [item.url])
+                                                if let first = added.first, !first.pinnedToTop {
+                                                    store.togglePinTop(first)
+                                                }
+                                                reloadFolderNotes()
+                                            },
+                                            onOpenNewWindow: {
+                                                let target = PinnedNote(url: item.url, isPinnedTop: false)
+                                                session.onOpenInNewWindow?(target)
+                                                onDismiss()
+                                            }
+                                        )
+                                        .id(entry.id)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.bottom, 8)
+                        }
+                        // 自适应紧凑高度：不留丑陋大白空，条目多时流畅滚动
+                        .frame(maxHeight: min(CGFloat(max(entries.count, 1)) * 62 + 54, 380))
+                        .onChange(of: keyboardNavTick.value) { _, _ in
+                            let idx = selectedIndex.value
+                            guard entries.indices.contains(idx) else { return }
+                            let targetID = entries[idx].id
+                            DispatchQueue.main.async {
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    proxy.scrollTo(targetID, anchor: .center)
                                 }
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
                     }
-                    // 自适应紧凑高度：不留丑陋大白空，条目多时流畅滚动
-                    .frame(maxHeight: min(CGFloat(max(entries.count, 1)) * 62 + 54, 380))
                 }
 
                 Divider()
@@ -2814,6 +2850,7 @@ private struct PinnedNoteRow: View {
 
 private enum CalendarFilterTab: String, CaseIterable, Identifiable {
     case all = "全部"
+    case notes = "笔记"
     case added = "新增"
     case completed = "完成"
     var id: String { rawValue }
@@ -2911,15 +2948,30 @@ private struct CalendarTaskPanel: View {
         state.statsByDay[selectedKey] ?? DayTaskSummary()
     }
 
+    private var visibleNotes: [CalendarNoteItem] {
+        switch state.filterTab {
+        case .all, .notes:
+            return selectedSummary.notes
+        case .added, .completed:
+            return []
+        }
+    }
+
     private var visibleItems: [CalendarTaskItem] {
         switch state.filterTab {
         case .all:
             return selectedSummary.allItems
+        case .notes:
+            return []
         case .added:
             return selectedSummary.added + selectedSummary.due
         case .completed:
             return selectedSummary.completed
         }
+    }
+
+    private var totalVisibleRows: Int {
+        visibleNotes.count + visibleItems.count
     }
 
     private var selectedDateLabel: String {
@@ -3047,19 +3099,32 @@ private struct CalendarTaskPanel: View {
 
                 // 选中日期的统计胶囊（可点击筛选）与明细列表
                 VStack(alignment: .leading, spacing: 9) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(selectedDateLabel)
-                            .font(.custom("PingFang SC", size: 13).weight(.semibold))
+                            .font(.custom("PingFang SC", size: 12.5).weight(.semibold))
                             .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
 
-                        Spacer()
+                        Spacer(minLength: 4)
+
+                        // 当天笔记统计（点击可筛选）
+                        CalendarStatPill(
+                            color: Color(red: 0.90, green: 0.52, blue: 0.10),
+                            text: L10n.t("笔记 \(selectedSummary.notes.count)", "Notes \(selectedSummary.notes.count)"),
+                            isSelected: state.filterTab == .notes
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                state.filterTab = (state.filterTab == .notes) ? .all : .notes
+                            }
+                        }
 
                         // 新增统计（含到期计数提示，点击可筛选）
                         CalendarStatPill(
                             color: Color(red: 0.09, green: 0.45, blue: 0.94),
                             text: selectedSummary.due.isEmpty
                                 ? L10n.t("新增 \(selectedSummary.added.count)", "Added \(selectedSummary.added.count)")
-                                : L10n.t("新增 \(selectedSummary.added.count) · 到期 \(selectedSummary.due.count)", "Added \(selectedSummary.added.count) · Due \(selectedSummary.due.count)"),
+                                : L10n.t("新增 \(selectedSummary.added.count)·到期 \(selectedSummary.due.count)", "Add \(selectedSummary.added.count)·Due \(selectedSummary.due.count)"),
                             isSelected: state.filterTab == .added
                         ) {
                             withAnimation(.easeInOut(duration: 0.15)) {
@@ -3079,14 +3144,21 @@ private struct CalendarTaskPanel: View {
                         }
                     }
 
-                    if visibleItems.isEmpty {
-                        Text(selectedSummary.hasAny ? L10n.t("该分类下暂无任务", "No tasks in this filter") : L10n.t("当天暂无新增或完成的任务记录", "No added or completed tasks on this day"))
+                    if totalVisibleRows == 0 {
+                        Text(selectedSummary.hasAny
+                             ? L10n.t("该分类下暂无记录", "No items in this filter")
+                             : L10n.t("当天暂无笔记或任务记录", "No notes or tasks recorded on this day"))
                             .font(.custom("PingFang SC", size: 12))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 3)
                     } else {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(alignment: .leading, spacing: 4) {
+                                ForEach(visibleNotes) { note in
+                                    CalendarNotePreviewRow(item: note) {
+                                        openSourceNote(note.sourceURL)
+                                    }
+                                }
                                 ForEach(visibleItems) { item in
                                     CalendarTaskPreviewRow(item: item) {
                                         openSourceNote(item.sourceURL)
@@ -3094,7 +3166,7 @@ private struct CalendarTaskPanel: View {
                                 }
                             }
                         }
-                        .frame(height: min(CGFloat(visibleItems.count) * 30, 124))
+                        .frame(height: min(CGFloat(totalVisibleRows) * 30, 148))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -3132,10 +3204,11 @@ private struct CalendarStatPill: View {
                     .fill(color)
                     .frame(width: 5.5, height: 5.5)
                 Text(text)
-                    .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                    .font(.custom("PingFang SC", size: 11).weight(.medium))
                     .foregroundStyle(isSelected ? Color.white : color)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 7)
             .padding(.vertical, 3.5)
             .background(
                 Capsule().fill(isSelected ? color : color.opacity(0.11))
@@ -3178,8 +3251,13 @@ private struct CalendarDayCell: View {
                                 : (isToday ? Color.primary : (isPast && !summary.hasAny ? Color.secondary.opacity(0.60) : Color.primary.opacity(0.88)))
                         )
 
-                    // 极简小圆点指示：蓝点 = 有新增/到期，绿点 = 有完成
-                    HStack(spacing: 3.5) {
+                    // 极简小圆点指示：橙点 = 有笔记，蓝点 = 有新增/到期，绿点 = 有完成
+                    HStack(spacing: 3) {
+                        if summary.hasNotes {
+                            Circle()
+                                .fill(Color(red: 0.90, green: 0.52, blue: 0.10))
+                                .frame(width: 4.5, height: 4.5)
+                        }
                         if summary.hasAddedOrDue {
                             Circle()
                                 .fill(Color(red: 0.14, green: 0.50, blue: 0.96))
@@ -3276,6 +3354,68 @@ private struct DayCornerBadge: View {
                     .strokeBorder(Color.calendarBadgeBorder, lineWidth: 1.0)
             )
             .shadow(color: Color.black.opacity(0.09), radius: 2, x: 0, y: 1)
+    }
+}
+
+private struct CalendarNotePreviewRow: View {
+    let item: CalendarNoteItem
+    let onTap: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    private var timeLabel: String {
+        guard item.activityDate != .distantPast else { return "" }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm"
+        return fmt.string(from: item.activityDate)
+    }
+
+    var body: some View {
+        let badgeColor = Color(red: 0.90, green: 0.52, blue: 0.10)
+
+        Button(action: onTap) {
+            HStack(spacing: 7) {
+                Text(L10n.t("笔记", "Note"))
+                    .font(.custom("PingFang SC", size: 10).weight(.semibold))
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .fill(badgeColor.opacity(0.13))
+                    )
+
+                Text(item.title)
+                    .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                    .foregroundStyle(Color.primary.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !item.preview.isEmpty {
+                    Text(item.preview)
+                        .font(.custom("PingFang SC", size: 11.5))
+                        .foregroundStyle(.secondary.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                if !timeLabel.isEmpty {
+                    Text(timeLabel)
+                        .font(.custom("PingFang SC", size: 10.5))
+                        .foregroundStyle(.secondary.opacity(0.75))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hover.value = $0 }
     }
 }
 

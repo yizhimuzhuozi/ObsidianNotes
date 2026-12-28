@@ -221,6 +221,81 @@ function wikiLinksPlugin(md) {
   })
 }
 
+/**
+ * 解析 Obsidian 原生划词注释语法 `==被注释文字==%% 注释内容 %%`（同时兼容旧版独立 `%% 注释 %%`）：
+ * - 在 Obsidian Live Preview 中：`==文字==` 显示原生高亮，紧随其后的 `%% 注释 %%` 可直接查看和编辑
+ * - 在 ObsidianNotes 中渲染为 Notion 风格蓝色划词高亮（span[data-comment]）
+ */
+function lineCommentsPlugin(md) {
+  md.core.ruler.after('obsidian-wiki-links', 'obsidian-line-comments', (state) => {
+    const tokens = state.tokens
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].type !== 'inline' || !Array.isArray(tokens[i].children)) continue
+      const children = tokens[i].children
+      const nextChildren = []
+      let linkDepth = 0
+
+      for (let j = 0; j < children.length; j++) {
+        const tok = children[j]
+        if (tok.type === 'link_open') {
+          linkDepth += 1
+          nextChildren.push(tok)
+          continue
+        }
+        if (tok.type === 'link_close') {
+          linkDepth = Math.max(0, linkDepth - 1)
+          nextChildren.push(tok)
+          continue
+        }
+        if (tok.type !== 'text' || linkDepth > 0 || !tok.content.includes('%%')) {
+          nextChildren.push(tok)
+          continue
+        }
+
+        const text = tok.content
+        // 优先匹配划词注释 `==高亮文字==%% 注释 %%`
+        const regex = /==([^=\n]+?)==[ \t]*%%([\s\S]+?)%%/g
+        let lastIdx = 0
+        let match
+        let matchedAny = false
+
+        while ((match = regex.exec(text)) !== null) {
+          const targetText = match[1] || ''
+          const commentBody = (match[2] || '').trim()
+          if (!targetText || !commentBody) continue
+
+          matchedAny = true
+          if (match.index > lastIdx) {
+            const beforeTok = new state.Token('text', '', 0)
+            beforeTok.content = text.slice(lastIdx, match.index)
+            nextChildren.push(beforeTok)
+          }
+
+          const openTok = new state.Token('html_inline', '', 0)
+          openTok.content = `<span data-comment="${escapeHtmlAttr(commentBody)}">`
+          const innerTok = new state.Token('text', '', 0)
+          innerTok.content = targetText
+          const closeTok = new state.Token('html_inline', '', 0)
+          closeTok.content = `</span>`
+          nextChildren.push(openTok, innerTok, closeTok)
+
+          lastIdx = match.index + match[0].length
+        }
+
+        if (!matchedAny) {
+          nextChildren.push(tok)
+        } else if (lastIdx < text.length) {
+          const tailTok = new state.Token('text', '', 0)
+          tailTok.content = text.slice(lastIdx)
+          nextChildren.push(tailTok)
+        }
+      }
+
+      tokens[i].children = nextChildren
+    }
+  })
+}
+
 const mdParser = new MarkdownIt({
   html: false,
   breaks: true,
@@ -229,6 +304,7 @@ const mdParser = new MarkdownIt({
   .use(taskListPlugin)
   .use(richLinksPlugin)
   .use(wikiLinksPlugin)
+  .use(lineCommentsPlugin)
 
 // 自定义图片渲染：支持 Obsidian 宽度语法 `![alt|280](src)` -> `<img src="..." data-width="280px">`
 const defaultImageRenderer = mdParser.renderer.rules.image
@@ -295,44 +371,34 @@ function serializeImage(node) {
 
 function serializeInline(node) {
   let out = ''
-  node.forEach((child) => {
-    if (child.isText) {
-      let text = child.text || ''
-      const marks = child.marks || []
-      const hasCode = marks.some((m) => m.type.name === 'code')
+  const children = []
+  node.forEach((child) => children.push(child))
 
-      if (hasCode) {
-        const tick = text.includes('`') ? '``' : '`'
-        text = `${tick}${text}${tick}`
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]
+    if (child.isText) {
+      // 若多个相邻文本节点带有同一个 commentMark（如划词内部包含粗体/斜体），合并包裹为同一个 `==...==%% 注释 %%`
+      const commentMark = (child.marks || []).find((m) => m.type.name === 'commentMark' && m.attrs?.comment)
+      if (commentMark) {
+        const commentText = String(commentMark.attrs.comment || '')
+          .replace(/%%/g, '% %')
+          .replace(/\r?\n+/g, ' ')
+          .trim()
+        let groupText = serializeTextNodeWithoutComment(child)
+        while (i + 1 < children.length && children[i + 1].isText) {
+          const nextMark = (children[i + 1].marks || []).find((m) => m.type.name === 'commentMark')
+          if (!nextMark || nextMark.attrs?.comment !== commentMark.attrs.comment) break
+          i += 1
+          groupText += serializeTextNodeWithoutComment(children[i])
+        }
+        if (commentText) {
+          out += `==${groupText}==%% ${commentText} %%`
+        } else {
+          out += groupText
+        }
       } else {
-        const linkMark = marks.find((m) => m.type.name === 'link')
-        for (const mark of marks) {
-          switch (mark.type.name) {
-            case 'bold':
-              text = `**${text}**`
-              break
-            case 'italic':
-              text = `*${text}*`
-              break
-            case 'strike':
-              text = `~~${text}~~`
-              break
-            case 'underline':
-              text = `<u>${text}</u>`
-              break
-          }
-        }
-        if (linkMark) {
-          const href = linkMark.attrs.href || ''
-          // 若展示文本与裸链接一致，保持最干净的裸链接形式
-          if (text.trim() === href.trim()) {
-            text = href
-          } else {
-            text = `[${text}](${href})`
-          }
-        }
+        out += serializeTextNodeWithoutComment(child)
       }
-      out += text
     } else if (child.type.name === 'hardBreak') {
       out += '\n'
     } else if (child.type.name === 'image') {
@@ -348,8 +414,46 @@ function serializeInline(node) {
         out += alias ? `[[${target}|${alias}]]` : `[[${target}]]`
       }
     }
-  })
+  }
   return out
+}
+
+function serializeTextNodeWithoutComment(child) {
+  let text = child.text || ''
+  const marks = (child.marks || []).filter((m) => m.type.name !== 'commentMark')
+  const hasCode = marks.some((m) => m.type.name === 'code')
+
+  if (hasCode) {
+    const tick = text.includes('`') ? '``' : '`'
+    return `${tick}${text}${tick}`
+  }
+
+  const linkMark = marks.find((m) => m.type.name === 'link')
+  for (const mark of marks) {
+    switch (mark.type.name) {
+      case 'bold':
+        text = `**${text}**`
+        break
+      case 'italic':
+        text = `*${text}*`
+        break
+      case 'strike':
+        text = `~~${text}~~`
+        break
+      case 'underline':
+        text = `<u>${text}</u>`
+        break
+    }
+  }
+  if (linkMark) {
+    const href = linkMark.attrs.href || ''
+    if (text.trim() === href.trim()) {
+      text = href
+    } else {
+      text = `[${text}](${href})`
+    }
+  }
+  return text
 }
 
 function serializeBlock(node, indent) {

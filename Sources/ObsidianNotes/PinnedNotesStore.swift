@@ -81,6 +81,13 @@ final class PinnedNotesStore: ObservableObject {
         }
     }
 
+    /// 是否一键隐藏已完成的待办任务
+    @Published var hideCompletedTasks: Bool {
+        didSet {
+            UserDefaults.standard.set(hideCompletedTasks, forKey: Keys.hideCompletedTasks)
+        }
+    }
+
     /// 是否已完成首次启动引导
     @Published var hasCompletedOnboarding: Bool {
         didSet {
@@ -120,6 +127,7 @@ final class PinnedNotesStore: ObservableObject {
         static let lastFolder = "ObsidianNotes.lastFolder.v1"
         static let newNoteDirectory = "ObsidianNotes.newNoteDirectory.v1"
         static let attachmentFolderName = "ObsidianNotes.attachmentFolderName.v1"
+        static let hideCompletedTasks = "ObsidianNotes.hideCompletedTasks.v1"
         static let hasCompletedOnboarding = "ObsidianNotes.hasCompletedOnboarding.v1"
     }
 
@@ -169,6 +177,8 @@ final class PinnedNotesStore: ObservableObject {
 
         let savedScale = UserDefaults.standard.integer(forKey: Keys.fontScale)
         self.fontScale = AppFontScale(rawValue: savedScale) ?? .scale100
+
+        self.hideCompletedTasks = UserDefaults.standard.bool(forKey: Keys.hideCompletedTasks)
 
         if let data = UserDefaults.standard.data(forKey: Keys.hotkeyConfig),
            let decoded = try? JSONDecoder().decode(HotkeyConfig.self, from: data) {

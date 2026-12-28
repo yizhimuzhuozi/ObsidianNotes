@@ -1,4 +1,4 @@
-import { Extension, InputRule, Node } from '@tiptap/core'
+import { Extension, InputRule, Mark, Node } from '@tiptap/core'
 import Heading from '@tiptap/extension-heading'
 import Image from '@tiptap/extension-image'
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
@@ -84,16 +84,27 @@ export const EmojiSoftener = Extension.create({
       const decos = []
       doc.descendants((node, pos) => {
         if (!node.isText || !node.text) return
-        const regex = /✅/g
+        const regex = /(\s*)✅(?:\s*(\d{4}-\d{2}-\d{2}))?/g
         let match
         while ((match = regex.exec(node.text)) !== null) {
           const from = pos + match.index
           const to = from + match[0].length
-          decos.push(
-            Decoration.inline(from, to, {
-              class: 'obsidian-done-emoji',
-            })
-          )
+          const dateStr = match[2]
+          if (dateStr) {
+            decos.push(
+              Decoration.inline(from, to, {
+                class: 'obsidian-done-dot',
+                'data-done-date': dateStr,
+              })
+            )
+          } else {
+            const emojiFrom = from + (match[1] ? match[1].length : 0)
+            decos.push(
+              Decoration.inline(emojiFrom, to, {
+                class: 'obsidian-done-emoji',
+              })
+            )
+          }
         }
       })
       return DecorationSet.create(doc, decos)
@@ -186,10 +197,10 @@ export const EmojiSoftener = Extension.create({
             const doneRegex = /\s*✅\s*\d{4}-\d{2}-\d{2}\s*$/
 
             if (checked) {
-              // 勾选完成：若尚未包含完成日期，自动在段落末尾追加 ` ✅ YYYY-MM-DD`
+              // 勾选完成：若尚未包含完成日期，自动在段落末尾追加纯文本 ` ✅ YYYY-MM-DD`（不继承链接/粗体等 mark）
               if (!doneRegex.test(paraText) && paraText.trim().length > 0) {
                 const suffix = ` ✅ ${formatTodayISO()}`
-                tr.insertText(suffix, paraContentEnd)
+                tr.insert(paraContentEnd, newState.schema.text(suffix))
                 modified = true
               }
             } else {
@@ -1373,3 +1384,875 @@ export function createWikiLink({ onOpenWikiLink, onHoverNode }) {
     },
   })
 }
+
+// MARK: - 7. Raycast Notes 同款行级拖拽排序手柄（支持待办项/列表项/普通块/折叠标题整组移动）
+
+const DRAGGABLE_BLOCK_TYPES = new Set([
+  'paragraph',
+  'heading',
+  'blockquote',
+  'codeBlock',
+  'image',
+  'linkBookmark',
+  'horizontalRule',
+  'table',
+  'taskItem',
+  'listItem',
+])
+
+const LIST_CONTAINER_TYPES = new Set(['taskList', 'bulletList', 'orderedList'])
+
+const DRAG_HANDLE_SVG = `<svg width="12" height="16" viewBox="0 0 12 16" fill="currentColor" aria-hidden="true">
+  <circle cx="3.6" cy="3.2" r="1.45"/>
+  <circle cx="8.4" cy="3.2" r="1.45"/>
+  <circle cx="3.6" cy="8" r="1.45"/>
+  <circle cx="8.4" cy="8" r="1.45"/>
+  <circle cx="3.6" cy="12.8" r="1.45"/>
+  <circle cx="8.4" cy="12.8" r="1.45"/>
+</svg>`
+
+/**
+ * 计算某个顶层标题折叠状态下所包含的全部连续节点范围 [from, to]
+ */
+function getFoldedHeadingGroup(doc, pos, node) {
+  if (!node || node.type.name !== 'heading') return null
+  const level = node.attrs.level || 1
+  if (!node.attrs.folded || level > 3) return null
+
+  const $pos = doc.resolve(pos)
+  if ($pos.depth !== 0) return null
+
+  const nodes = [node]
+  let endPos = pos + node.nodeSize
+  let idx = $pos.index(0) + 1
+
+  while (idx < doc.childCount) {
+    const next = doc.child(idx)
+    if (next.type.name === 'heading' && (next.attrs.level || 1) <= level) {
+      break
+    }
+    nodes.push(next)
+    endPos += next.nodeSize
+    idx += 1
+  }
+
+  return { from: pos, to: endPos, nodes }
+}
+
+/**
+ * 向上/向下合并文档顶层相邻的同类列表，避免移动列表项后出现多余的空行或断裂列表
+ */
+function mergeAdjacentTopLevelLists(tr) {
+  let merged = true
+  while (merged) {
+    merged = false
+    const doc = tr.doc
+    let offset = 0
+    for (let i = 0; i < doc.childCount - 1; i++) {
+      const curr = doc.child(i)
+      const next = doc.child(i + 1)
+      const joinPos = offset + curr.nodeSize
+      if (
+        LIST_CONTAINER_TYPES.has(curr.type.name) &&
+        curr.type.name === next.type.name &&
+        tr.doc.resolve(joinPos).depth === 0
+      ) {
+        try {
+          tr.join(joinPos)
+          merged = true
+          break
+        } catch {
+          // 无法 join 时跳过
+        }
+      }
+      offset = joinPos
+    }
+  }
+}
+
+/**
+ * 从 ProseMirror DOM 节点反查对应的可拖拽文档节点与起始位置
+ */
+function resolveDraggableNodeFromDOM(view, dom) {
+  if (!view || !dom) return null
+  const { doc } = view.state
+  let rawPos
+  try {
+    rawPos = view.posAtDOM(dom, 0)
+  } catch {
+    return null
+  }
+  if (typeof rawPos !== 'number' || rawPos < 0 || rawPos > doc.content.size) return null
+
+  const directNode = doc.nodeAt(rawPos)
+  if (directNode && DRAGGABLE_BLOCK_TYPES.has(directNode.type.name)) {
+    const nodeDom = view.nodeDOM(rawPos)
+    if (nodeDom === dom || (nodeDom instanceof Element && nodeDom.contains(dom))) {
+      return { pos: rawPos, node: directNode }
+    }
+  }
+
+  const $pos = doc.resolve(rawPos)
+  for (let d = $pos.depth; d >= 1; d--) {
+    const ancestor = $pos.node(d)
+    if (!DRAGGABLE_BLOCK_TYPES.has(ancestor.type.name)) continue
+    const beforePos = $pos.before(d)
+    const nodeDom = view.nodeDOM(beforePos)
+    if (nodeDom === dom) {
+      return { pos: beforePos, node: ancestor }
+    }
+  }
+
+  for (let d = $pos.depth; d >= 1; d--) {
+    const ancestor = $pos.node(d)
+    if (DRAGGABLE_BLOCK_TYPES.has(ancestor.type.name)) {
+      return { pos: $pos.before(d), node: ancestor }
+    }
+  }
+  return null
+}
+
+/**
+ * 收集编辑器中所有当前可见的可拖拽块 DOM 及其位置信息
+ */
+function collectVisibleDraggableBlocks(view) {
+  const pmEl = view.dom
+  if (!pmEl) return []
+
+  const results = []
+  const seenDom = new Set()
+
+  const walk = (container) => {
+    const children = container.children
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i]
+      if (!(el instanceof HTMLElement)) continue
+      if (el.classList.contains('folded-block-hidden')) continue
+      const style = window.getComputedStyle(el)
+      if (style.display === 'none' || style.visibility === 'hidden') continue
+
+      const tag = el.tagName
+      if (tag === 'UL' || tag === 'OL') {
+        // 列表容器本身不作为行手柄，递归进入每个 li
+        walk(el)
+        continue
+      }
+
+      if (tag === 'LI') {
+        if (!seenDom.has(el)) {
+          const rect = el.getBoundingClientRect()
+          if (rect.height > 0) {
+            seenDom.add(el)
+            results.push({ dom: el, rect, isListItem: true })
+          }
+        }
+        // 递归扫描 li 内部的嵌套子列表
+        const subLists = el.querySelectorAll(':scope > ul, :scope > ol, :scope > div > ul, :scope > div > ol')
+        for (let j = 0; j < subLists.length; j++) {
+          walk(subLists[j])
+        }
+        continue
+      }
+
+      if (!seenDom.has(el)) {
+        const rect = el.getBoundingClientRect()
+        if (rect.height > 0) {
+          seenDom.add(el)
+          results.push({ dom: el, rect, isListItem: false })
+        }
+      }
+    }
+  }
+
+  walk(pmEl)
+  return results
+}
+
+/**
+ * 根据鼠标位置查找命中的最内层可见可拖拽块
+ */
+function findHoveredBlockElement(view, clientX, clientY) {
+  const pmEl = view.dom
+  if (!pmEl) return null
+  const pmRect = pmEl.getBoundingClientRect()
+  if (clientY < pmRect.top - 8 || clientY > pmRect.bottom + 8) return null
+  if (clientX < pmRect.left - 36 || clientX > pmRect.right + 12) return null
+
+  const candidates = collectVisibleDraggableBlocks(view)
+  if (candidates.length === 0) return null
+
+  // 1. 优先找垂直区间直接包含 clientY 的最内层块（如嵌套子列表项优先于父列表项）
+  let matched = null
+  let smallestHeight = Infinity
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i]
+    if (clientY >= item.rect.top - 2 && clientY <= item.rect.bottom + 2) {
+      // 若是嵌套结构，优先面积/高度更小（更内层）的元素
+      if (item.rect.height <= smallestHeight) {
+        smallestHeight = item.rect.height
+        matched = item.dom
+      }
+    }
+  }
+  if (matched) return matched
+
+  // 2. 若鼠标刚好在行间距中，吸附到垂直距离 16px 内最近的一行
+  let nearest = null
+  let minDist = 16
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i]
+    const dist = clientY < item.rect.top ? item.rect.top - clientY : clientY - item.rect.bottom
+    if (dist < minDist) {
+      minDist = dist
+      nearest = item.dom
+    }
+  }
+  return nearest
+}
+
+/**
+ * 计算手柄应垂直对齐的首行中线 Y 坐标（视口坐标）
+ */
+function computeHandleAnchorCenterY(dom) {
+  const rect = dom.getBoundingClientRect()
+  if (dom.tagName === 'LI') {
+    const label = dom.querySelector(':scope > label')
+    if (label) {
+      const lr = label.getBoundingClientRect()
+      if (lr.height > 0) return lr.top + lr.height / 2
+    }
+    const firstP = dom.querySelector(':scope > div > p, :scope > p')
+    if (firstP) {
+      const pr = firstP.getBoundingClientRect()
+      const lh = parseFloat(window.getComputedStyle(firstP).lineHeight) || 24
+      return pr.top + Math.min(pr.height, lh) / 2
+    }
+  }
+  if (dom.classList.contains('foldable-heading-row')) {
+    const h = dom.querySelector('h1, h2, h3, h4')
+    if (h) {
+      const hr = h.getBoundingClientRect()
+      return hr.top + hr.height / 2
+    }
+  }
+  if (
+    dom.classList.contains('raycast-image-wrapper') ||
+    dom.classList.contains('raycast-codeblock') ||
+    dom.classList.contains('notion-bookmark-card') ||
+    dom.classList.contains('obsidian-table-wrap')
+  ) {
+    return rect.height <= 40 ? rect.top + rect.height / 2 : rect.top + 18
+  }
+  const lh = parseFloat(window.getComputedStyle(dom).lineHeight) || 24
+  return rect.top + Math.min(rect.height, lh) / 2
+}
+
+/**
+ * 执行节点移动事务（支持列表项重排、跨块移动、顶层块插入列表拆分、折叠标题整组移动）
+ */
+function executeBlockMove(view, sourceInfo, targetInfo) {
+  const { state } = view
+  const { doc, schema } = state
+
+  const { pos: sourcePos, node: sourceNode } = sourceInfo
+  const { pos: targetPos, node: targetNode, placement } = targetInfo
+
+  const foldedGroup = getFoldedHeadingGroup(doc, sourcePos, sourceNode)
+  const sourceFrom = foldedGroup ? foldedGroup.from : sourcePos
+  const sourceTo = foldedGroup ? foldedGroup.to : sourcePos + sourceNode.nodeSize
+  const sourceNodes = foldedGroup ? foldedGroup.nodes : [sourceNode]
+
+  // 禁止将块拖放到自身或自身子内容中
+  if (targetPos >= sourceFrom && targetPos < sourceTo) return false
+
+  const $source = doc.resolve(sourcePos)
+  const sourceIsListItem = sourceNode.type.name === 'taskItem' || sourceNode.type.name === 'listItem'
+  const sourceParentList = sourceIsListItem && $source.depth >= 1 ? $source.node($source.depth) : null
+  const sourceParentListPos = sourceIsListItem && $source.depth >= 1 ? $source.before($source.depth) : null
+
+  // 计算源删除区间：若源项是所在列表的唯一子项，连同该空壳列表一并移除
+  let deleteFrom = sourceFrom
+  let deleteTo = sourceTo
+  if (sourceIsListItem && sourceParentList && sourceParentList.childCount === 1 && sourceParentListPos !== null) {
+    deleteFrom = sourceParentListPos
+    deleteTo = sourceParentListPos + sourceParentList.nodeSize
+  }
+
+  // 解析目标实际插入位置与插入内容
+  const $target = doc.resolve(targetPos)
+  const targetIsListItem = targetNode.type.name === 'taskItem' || targetNode.type.name === 'listItem'
+
+  // 若目标是折叠标题且落在其下方，则落点顺延至整个折叠分组末尾，避免塞入隐藏区
+  const targetFoldedGroup = placement === 'after' ? getFoldedHeadingGroup(doc, targetPos, targetNode) : null
+  const effectiveTargetEnd = targetFoldedGroup ? targetFoldedGroup.to : targetPos + targetNode.nodeSize
+
+  let tr = state.tr
+  tr.setMeta('preserveScroll', true)
+
+  // 情况 1：源是列表项（taskItem / listItem）
+  if (sourceIsListItem && sourceParentList) {
+    if (targetIsListItem) {
+      const targetParentList = $target.node($target.depth)
+      const sameListType = targetParentList && targetParentList.type.name === sourceParentList.type.name
+
+      if (sameListType) {
+        const insertPos = placement === 'before' ? targetPos : targetPos + targetNode.nodeSize
+        if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+        if (insertPos > deleteTo) {
+          tr.insert(insertPos, sourceNode)
+          tr.delete(deleteFrom, deleteTo)
+        } else {
+          tr.delete(deleteFrom, deleteTo)
+          tr.insert(insertPos, sourceNode)
+        }
+        mergeAdjacentTopLevelLists(tr)
+        view.dispatch(tr)
+        return true
+      }
+
+      // 异构列表（如 taskItem 拖到 bulletList 的项旁）：落到对应顶层列表外或拆分顶层列表
+      const wrappedList = sourceParentList.type.create(null, [sourceNode])
+      return insertTopLevelNodesNearListItem(view, tr, [wrappedList], deleteFrom, deleteTo, targetPos, targetNode, placement)
+    }
+
+    // 目标是顶层非列表块：用原列表容器包裹后插在顶层
+    const wrappedList = sourceParentList.type.create(null, [sourceNode])
+    const insertPos = placement === 'before' ? targetPos : effectiveTargetEnd
+    if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+    if (insertPos > deleteTo) {
+      tr.insert(insertPos, wrappedList)
+      tr.delete(deleteFrom, deleteTo)
+    } else {
+      tr.delete(deleteFrom, deleteTo)
+      tr.insert(insertPos, wrappedList)
+    }
+    mergeAdjacentTopLevelLists(tr)
+    view.dispatch(tr)
+    return true
+  }
+
+  // 情况 2：源是顶层块（或折叠标题整组）
+  if (targetIsListItem) {
+    return insertTopLevelNodesNearListItem(view, tr, sourceNodes, deleteFrom, deleteTo, targetPos, targetNode, placement)
+  }
+
+  // 顶层块 -> 顶层块
+  const insertPos = placement === 'before' ? targetPos : effectiveTargetEnd
+  if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+
+  if (insertPos > deleteTo) {
+    tr.insert(insertPos, sourceNodes)
+    tr.delete(deleteFrom, deleteTo)
+  } else {
+    tr.delete(deleteFrom, deleteTo)
+    tr.insert(insertPos, sourceNodes)
+  }
+  mergeAdjacentTopLevelLists(tr)
+  view.dispatch(tr)
+  return true
+}
+
+/**
+ * 将顶层块节点数组插入到某个列表项的上方/下方（必要时智能拆分顶层列表）
+ */
+function insertTopLevelNodesNearListItem(view, tr, nodesToInsert, deleteFrom, deleteTo, targetPos, targetNode, placement) {
+  const { doc } = view.state
+  const $target = doc.resolve(targetPos)
+  if ($target.depth < 1) return false
+
+  const topListPos = $target.before(1)
+  const topList = $target.node(1)
+  if (!topList || !LIST_CONTAINER_TYPES.has(topList.type.name)) return false
+
+  // 找到目标项在顶层列表中的直接子项索引（兼容嵌套子列表）
+  const topItemIndex = $target.index(1)
+  const splitIndex = placement === 'before' ? topItemIndex : topItemIndex + 1
+
+  if (splitIndex <= 0) {
+    const insertPos = topListPos
+    if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+    if (insertPos > deleteTo) {
+      tr.insert(insertPos, nodesToInsert)
+      tr.delete(deleteFrom, deleteTo)
+    } else {
+      tr.delete(deleteFrom, deleteTo)
+      tr.insert(insertPos, nodesToInsert)
+    }
+    mergeAdjacentTopLevelLists(tr)
+    view.dispatch(tr)
+    return true
+  }
+
+  if (splitIndex >= topList.childCount) {
+    const insertPos = topListPos + topList.nodeSize
+    if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+    if (insertPos > deleteTo) {
+      tr.insert(insertPos, nodesToInsert)
+      tr.delete(deleteFrom, deleteTo)
+    } else {
+      tr.delete(deleteFrom, deleteTo)
+      tr.insert(insertPos, nodesToInsert)
+    }
+    mergeAdjacentTopLevelLists(tr)
+    view.dispatch(tr)
+    return true
+  }
+
+  // 在列表中间拆分：上段列表 + 插入节点 + 下段列表
+  const beforeItems = []
+  const afterItems = []
+  for (let i = 0; i < topList.childCount; i++) {
+    if (i < splitIndex) beforeItems.push(topList.child(i))
+    else afterItems.push(topList.child(i))
+  }
+  const replacement = [
+    topList.type.create(topList.attrs, beforeItems),
+    ...nodesToInsert,
+    topList.type.create(topList.attrs, afterItems),
+  ]
+
+  const topListEnd = topListPos + topList.nodeSize
+  if (topListPos > deleteTo) {
+    tr.replaceWith(topListPos, topListEnd, replacement)
+    tr.delete(deleteFrom, deleteTo)
+  } else if (topListEnd <= deleteFrom) {
+    tr.delete(deleteFrom, deleteTo)
+    tr.replaceWith(topListPos, topListEnd, replacement)
+  } else {
+    // 源本身就在当前这个顶层列表内（例如把异构嵌套项拖出来），先删源再映射重算
+    tr.delete(deleteFrom, deleteTo)
+    const mappedTopStart = tr.mapping.map(topListPos)
+    const mappedTopEnd = tr.mapping.map(topListEnd)
+    tr.insert(mappedTopEnd, nodesToInsert)
+  }
+  mergeAdjacentTopLevelLists(tr)
+  view.dispatch(tr)
+  return true
+}
+
+export const BlockDragHandle = Extension.create({
+  name: 'blockDragHandle',
+
+  addProseMirrorPlugins() {
+    const dragKey = new PluginKey('blockDragHandle')
+
+    return [
+      new Plugin({
+        key: dragKey,
+        view(editorView) {
+          const scrollViewport = document.getElementById('scroll-viewport') || document.body
+
+          // 1. 单例悬浮 6 点拖拽手柄（默认隐藏，悬停行时浮现）
+          const handleEl = document.createElement('button')
+          handleEl.type = 'button'
+          handleEl.className = 'block-drag-handle'
+          handleEl.setAttribute('aria-label', tEditor('拖动以移动位置', 'Drag to move'))
+          handleEl.title = tEditor('拖动以移动位置', 'Drag to move')
+          handleEl.innerHTML = DRAG_HANDLE_SVG
+          scrollViewport.appendChild(handleEl)
+
+          // 2. 蓝色水平落点指示线
+          const indicatorEl = document.createElement('div')
+          indicatorEl.className = 'block-drop-indicator'
+          scrollViewport.appendChild(indicatorEl)
+
+          // 3. 跟随鼠标的精简毛玻璃预览浮层
+          const ghostEl = document.createElement('div')
+          ghostEl.className = 'block-drag-ghost'
+          document.body.appendChild(ghostEl)
+
+          let hoveredDom = null
+          let hideTimer = null
+          let isDragging = false
+          let dragState = null
+          let autoScrollRAF = null
+          let lastPointerY = 0
+
+          const clearHideTimer = () => {
+            if (hideTimer) {
+              clearTimeout(hideTimer)
+              hideTimer = null
+            }
+          }
+
+          const hideHandle = () => {
+            clearHideTimer()
+            if (isDragging) return
+            hoveredDom = null
+            handleEl.classList.remove('is-visible', 'is-compact')
+          }
+
+          const scheduleHideHandle = (delay = 140) => {
+            clearHideTimer()
+            hideTimer = setTimeout(() => {
+              if (!isDragging) hideHandle()
+            }, delay)
+          }
+
+          const positionHandleForDom = (dom) => {
+            if (!dom || !dom.isConnected) {
+              hideHandle()
+              return
+            }
+            const vpRect = scrollViewport.getBoundingClientRect()
+            const rect = dom.getBoundingClientRect()
+            if (rect.height <= 0) {
+              hideHandle()
+              return
+            }
+
+            // 检查是否是带折叠三角的 H1-H3 标题行
+            const isFoldableHeading =
+              dom.classList.contains('foldable-heading-row') &&
+              (dom.classList.contains('level-1') ||
+                dom.classList.contains('level-2') ||
+                dom.classList.contains('level-3'))
+
+            handleEl.classList.toggle('is-compact', isFoldableHeading)
+
+            const centerY = computeHandleAnchorCenterY(dom)
+            const handleHeight = 22
+            const top = centerY - vpRect.top + scrollViewport.scrollTop - handleHeight / 2
+
+            const leftOffset = isFoldableHeading ? 24 : 21
+            const rawLeft = rect.left - vpRect.left - leftOffset
+            const left = Math.max(1, rawLeft)
+
+            handleEl.style.top = `${Math.round(top)}px`
+            handleEl.style.left = `${Math.round(left)}px`
+            handleEl.classList.add('is-visible')
+          }
+
+          const stopAutoScroll = () => {
+            if (autoScrollRAF) {
+              cancelAnimationFrame(autoScrollRAF)
+              autoScrollRAF = null
+            }
+          }
+
+          const updateDropTarget = (clientX, clientY) => {
+            if (!dragState) return
+            const candidates = collectVisibleDraggableBlocks(editorView)
+            if (candidates.length === 0) {
+              dragState.target = null
+              indicatorEl.classList.remove('is-visible')
+              return
+            }
+
+            // 找出鼠标 Y 最匹配的落点（上方或下方）
+            let best = null
+            let bestDist = Infinity
+
+            for (let i = 0; i < candidates.length; i++) {
+              const c = candidates[i]
+              const resolved = resolveDraggableNodeFromDOM(editorView, c.dom)
+              if (!resolved) continue
+              // 排除自身及自身子内容
+              if (resolved.pos >= dragState.sourceFrom && resolved.pos < dragState.sourceTo) continue
+
+              const midY = c.rect.top + c.rect.height / 2
+              const placement = clientY < midY ? 'before' : 'after'
+              const edgeY = placement === 'before' ? c.rect.top : c.rect.bottom
+              const dist = Math.abs(clientY - edgeY)
+
+              // 如果鼠标刚好在当前块范围内，给予更优先权重（嵌套子项同样精确）
+              const insideBonus = clientY >= c.rect.top && clientY <= c.rect.bottom ? 0.45 : 1
+              const score = dist * insideBonus
+
+              if (score < bestDist) {
+                bestDist = score
+                best = {
+                  dom: c.dom,
+                  rect: c.rect,
+                  pos: resolved.pos,
+                  node: resolved.node,
+                  placement,
+                }
+              }
+            }
+
+            if (!best) {
+              dragState.target = null
+              indicatorEl.classList.remove('is-visible')
+              return
+            }
+
+            dragState.target = best
+            const vpRect = scrollViewport.getBoundingClientRect()
+            const lineY =
+              (best.placement === 'before' ? best.rect.top - 2 : best.rect.bottom + 2) -
+              vpRect.top +
+              scrollViewport.scrollTop
+            const lineLeft = Math.max(20, best.rect.left - vpRect.left)
+            const lineWidth = Math.max(60, Math.min(vpRect.width - lineLeft - 20, best.rect.width))
+
+            indicatorEl.style.top = `${Math.round(lineY)}px`
+            indicatorEl.style.left = `${Math.round(lineLeft)}px`
+            indicatorEl.style.width = `${Math.round(lineWidth)}px`
+            indicatorEl.classList.add('is-visible')
+          }
+
+          const tickAutoScroll = () => {
+            if (!isDragging) {
+              stopAutoScroll()
+              return
+            }
+            const vpRect = scrollViewport.getBoundingClientRect()
+            const topZone = vpRect.top + 68
+            const bottomZone = vpRect.bottom - 88
+            let delta = 0
+            if (lastPointerY < topZone) {
+              delta = -Math.max(4, Math.round((topZone - lastPointerY) * 0.22))
+            } else if (lastPointerY > bottomZone) {
+              delta = Math.max(4, Math.round((lastPointerY - bottomZone) * 0.22))
+            }
+            if (delta !== 0) {
+              scrollViewport.scrollTop += delta
+              updateDropTarget(dragState?.lastX || 0, lastPointerY)
+            }
+            autoScrollRAF = requestAnimationFrame(tickAutoScroll)
+          }
+
+          const cleanupDrag = () => {
+            stopAutoScroll()
+            if (dragState?.sourceDom) {
+              dragState.sourceDom.classList.remove('is-drag-source')
+            }
+            document.body.classList.remove('is-dragging-block')
+            handleEl.classList.remove('is-dragging')
+            indicatorEl.classList.remove('is-visible')
+            ghostEl.classList.remove('is-visible')
+            ghostEl.textContent = ''
+            isDragging = false
+            dragState = null
+            window.removeEventListener('mousemove', onDragMove, true)
+            window.removeEventListener('mouseup', onDragEnd, true)
+            window.removeEventListener('keydown', onDragKeyDown, true)
+          }
+
+          const onDragKeyDown = (e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              cleanupDrag()
+              hideHandle()
+            }
+          }
+
+          const onDragMove = (e) => {
+            if (!dragState) return
+            dragState.lastX = e.clientX
+            lastPointerY = e.clientY
+
+            if (!isDragging) {
+              const dx = e.clientX - dragState.startX
+              const dy = e.clientY - dragState.startY
+              if (Math.hypot(dx, dy) < 4) return
+
+              isDragging = true
+              document.body.classList.add('is-dragging-block')
+              handleEl.classList.add('is-dragging')
+              dragState.sourceDom.classList.add('is-drag-source')
+
+              // 构建精简预览条文本
+              const rawText = (dragState.sourceNode.textContent || '').replace(/\s+/g, ' ').trim()
+              const foldedCount = dragState.foldedCount || 0
+              let previewLabel = rawText
+              if (!previewLabel) {
+                if (dragState.sourceNode.type.name === 'image') previewLabel = tEditor('图片', 'Image')
+                else if (dragState.sourceNode.type.name === 'linkBookmark') previewLabel = dragState.sourceNode.attrs.title || tEditor('网页书签', 'Bookmark')
+                else if (dragState.sourceNode.type.name === 'codeBlock') previewLabel = tEditor('代码块', 'Code Block')
+                else if (dragState.sourceNode.type.name === 'horizontalRule') previewLabel = tEditor('分割线', 'Divider')
+                else previewLabel = tEditor('空行', 'Empty line')
+              }
+              if (previewLabel.length > 36) previewLabel = `${previewLabel.slice(0, 36)}…`
+              if (foldedCount > 0) {
+                previewLabel += tEditor(` (+${foldedCount} 项)`, ` (+${foldedCount})`)
+              }
+              ghostEl.textContent = previewLabel
+              ghostEl.classList.add('is-visible')
+              tickAutoScroll()
+            }
+
+            e.preventDefault()
+            ghostEl.style.transform = `translate3d(${Math.round(e.clientX + 14)}px, ${Math.round(e.clientY - 14)}px, 0)`
+            updateDropTarget(e.clientX, e.clientY)
+          }
+
+          const onDragEnd = (e) => {
+            if (!dragState) return
+            const wasDragging = isDragging
+            const snapshot = dragState
+            cleanupDrag()
+
+            if (!wasDragging) {
+              // 轻点手柄（未拖动）：选中当前块/行
+              try {
+                const { state } = editorView
+                const tr = state.tr
+                const $from = state.doc.resolve(Math.min(snapshot.sourcePos + 1, state.doc.content.size))
+                const $to = state.doc.resolve(Math.max(snapshot.sourcePos + 1, snapshot.sourceTo - 1))
+                tr.setSelection(TextSelection.create(state.doc, $from.pos, $to.pos))
+                editorView.dispatch(tr)
+                editorView.focus()
+              } catch {}
+              return
+            }
+
+            if (snapshot.target) {
+              try {
+                executeBlockMove(
+                  editorView,
+                  { pos: snapshot.sourcePos, node: snapshot.sourceNode },
+                  snapshot.target
+                )
+              } catch (err) {
+                console.warn('Block drag move failed:', err)
+              }
+            }
+            hideHandle()
+          }
+
+          handleEl.addEventListener('mouseenter', () => {
+            clearHideTimer()
+          })
+
+          handleEl.addEventListener('mouseleave', () => {
+            if (!isDragging) scheduleHideHandle(140)
+          })
+
+          handleEl.addEventListener('mousedown', (e) => {
+            if (e.button !== 0 || !hoveredDom) return
+            e.preventDefault()
+            e.stopPropagation()
+
+            const resolved = resolveDraggableNodeFromDOM(editorView, hoveredDom)
+            if (!resolved) return
+
+            const foldedGroup = getFoldedHeadingGroup(editorView.state.doc, resolved.pos, resolved.node)
+            const sourceFrom = foldedGroup ? foldedGroup.from : resolved.pos
+            const sourceTo = foldedGroup ? foldedGroup.to : resolved.pos + resolved.node.nodeSize
+
+            dragState = {
+              sourceDom: hoveredDom,
+              sourcePos: resolved.pos,
+              sourceNode: resolved.node,
+              sourceFrom,
+              sourceTo,
+              foldedCount: foldedGroup ? Math.max(0, foldedGroup.nodes.length - 1) : 0,
+              startX: e.clientX,
+              startY: e.clientY,
+              lastX: e.clientX,
+              target: null,
+            }
+            lastPointerY = e.clientY
+
+            window.addEventListener('mousemove', onDragMove, true)
+            window.addEventListener('mouseup', onDragEnd, true)
+            window.addEventListener('keydown', onDragKeyDown, true)
+          })
+
+          const onViewportMouseMove = (e) => {
+            if (isDragging) return
+            const target = e.target
+            if (target instanceof Element && handleEl.contains(target)) {
+              clearHideTimer()
+              return
+            }
+            // 鼠标悬停在链接弹窗上时隐藏手柄，避免干扰
+            if (target instanceof Element && target.closest('.link-mode-popover')) {
+              scheduleHideHandle(100)
+              return
+            }
+            const found = findHoveredBlockElement(editorView, e.clientX, e.clientY)
+            if (found) {
+              clearHideTimer()
+              hoveredDom = found
+              positionHandleForDom(found)
+            } else {
+              scheduleHideHandle(140)
+            }
+          }
+
+          const onViewportMouseLeave = () => {
+            if (!isDragging) scheduleHideHandle(120)
+          }
+
+          const onViewportScroll = () => {
+            if (!isDragging) hideHandle()
+          }
+
+          const onKeyDownHide = (e) => {
+            if (!isDragging && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              hideHandle()
+            }
+          }
+
+          scrollViewport.addEventListener('mousemove', onViewportMouseMove, { passive: true })
+          scrollViewport.addEventListener('mouseleave', onViewportMouseLeave, { passive: true })
+          scrollViewport.addEventListener('scroll', onViewportScroll, { passive: true })
+          editorView.dom.addEventListener('keydown', onKeyDownHide, { passive: true })
+
+          return {
+            update() {
+              if (!isDragging && hoveredDom) {
+                if (!hoveredDom.isConnected) {
+                  hideHandle()
+                } else {
+                  positionHandleForDom(hoveredDom)
+                }
+              }
+            },
+            destroy() {
+              cleanupDrag()
+              clearHideTimer()
+              scrollViewport.removeEventListener('mousemove', onViewportMouseMove)
+              scrollViewport.removeEventListener('mouseleave', onViewportMouseLeave)
+              scrollViewport.removeEventListener('scroll', onViewportScroll)
+              editorView.dom.removeEventListener('keydown', onKeyDownHide)
+              handleEl.remove()
+              indicatorEl.remove()
+              ghostEl.remove()
+            },
+          }
+        },
+      }),
+    ]
+  },
+})
+
+// MARK: - 8. Notion 风格划词蓝色注释（Mark 形式，底层存储为 Obsidian 原生 ==文字==%% 注释 %%）
+
+export const COMMENT_BUBBLE_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <path d="M3.2 2.5H12.8C13.74 2.5 14.5 3.26 14.5 4.2V9.8C14.5 10.74 13.74 11.5 12.8 11.5H6.8L3.7 13.8C3.37 14.05 2.9 13.81 2.9 13.4V11.5H3.2C2.26 11.5 1.5 10.74 1.5 9.8V4.2C1.5 3.26 2.26 2.5 3.2 2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+  <path d="M5.2 5.9H10.8M5.2 8.4H8.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+</svg>`
+
+export const COMMENT_ADD_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <path d="M3.2 2.5H12.8C13.74 2.5 14.5 3.26 14.5 4.2V9.8C14.5 10.74 13.74 11.5 12.8 11.5H6.8L3.7 13.8C3.37 14.05 2.9 13.81 2.9 13.4V11.5H3.2C2.26 11.5 1.5 10.74 1.5 9.8V4.2C1.5 3.26 2.26 2.5 3.2 2.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+  <path d="M8 5.1V8.9M6.1 7H9.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>`
+
+export const CommentMark = Mark.create({
+  name: 'commentMark',
+  inclusive: false,
+  excludes: '',
+
+  addAttributes() {
+    return {
+      comment: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-comment') || '',
+        renderHTML: (attrs) => (attrs.comment ? { 'data-comment': attrs.comment } : {}),
+      },
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'span[data-comment]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['span', { class: 'notion-comment-mark', ...HTMLAttributes }, 0]
+  },
+})
