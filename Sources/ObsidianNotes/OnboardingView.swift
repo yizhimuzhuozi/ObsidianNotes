@@ -567,12 +567,8 @@ private struct OnboardingSectionCard<Content: View>: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(Color.raycastTopCapsuleFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.primary.opacity(0.045))
             )
     }
 }
@@ -586,11 +582,11 @@ private struct OnboardingFeatureRow: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(tint.opacity(0.13))
+                Circle()
+                    .fill(tint.opacity(0.14))
                     .frame(width: 34, height: 34)
                 Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(tint)
             }
 
@@ -600,7 +596,7 @@ private struct OnboardingFeatureRow: View {
                     .foregroundStyle(.primary)
                 Text(subtitle)
                     .font(.custom("PingFang SC", size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.58))
                     .lineLimit(2)
             }
 
@@ -609,12 +605,8 @@ private struct OnboardingFeatureRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.raycastTopCapsuleFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.075), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(Color.primary.opacity(0.042))
         )
     }
 }
@@ -627,18 +619,22 @@ private struct OnboardingTipRow: View {
     var body: some View {
         HStack(spacing: 9) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(0.54))
                 .frame(width: 18, alignment: .center)
 
             Text(text)
-                .font(.custom("PingFang SC", size: 12.5))
-                .foregroundStyle(.primary.opacity(0.88))
+                .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                .foregroundStyle(Color.primary.opacity(0.86))
                 .lineLimit(1)
 
             Spacer(minLength: 6)
 
-            ShortcutKeycaps(keys: keys)
+            Text(keys.joined(separator: " "))
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .foregroundStyle(Color.primary.opacity(0.46))
+                .tracking(0.3)
+                .fixedSize()
         }
     }
 }

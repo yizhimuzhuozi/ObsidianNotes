@@ -33,6 +33,9 @@ private final class NoteViewUIState: ObservableObject {
     @Published var activeOverlay: ActiveOverlay = .none
     @Published var showLinkPrompt = false
     @Published var linkInputText = ""
+    @Published var showRenamePrompt = false
+    @Published var renameInputText = ""
+    @Published var renameErrorMessage: String? = nil
     @Published var isDropTargeted = false
     @Published var isWindowHovered = false
 
@@ -190,12 +193,22 @@ private struct AutoFocusSearchField: NSViewRepresentable {
 // MARK: - 颜色与通透无白底玻璃胶囊（彻底告别牛奶白药丸感）
 
 extension Color {
+    static var raycastGlassTopTint: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.13, green: 0.135, blue: 0.15, alpha: 0.36)
+            } else {
+                return NSColor(calibratedRed: 0.98, green: 0.985, blue: 0.995, alpha: 0.38)
+            }
+        })
+    }
+
     static var raycastGlassTint: Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-                return NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.12, alpha: 0.34)
+                return NSColor(calibratedRed: 0.10, green: 0.105, blue: 0.12, alpha: 0.28)
             } else {
-                return NSColor(calibratedRed: 0.94, green: 0.945, blue: 0.955, alpha: 0.30)
+                return NSColor(calibratedRed: 0.94, green: 0.95, blue: 0.965, alpha: 0.25)
             }
         })
     }
@@ -722,6 +735,7 @@ struct NoteView: View {
     @ObservedObject var syncManager: FileSyncManager
     @StateObject private var ui = NoteViewUIState()
     @StateObject private var onboardingState = OnboardingState()
+    @StateObject private var containerSize = LocalState(CGSize(width: 440, height: 640))
 
     init(session: NoteWindowSession) {
         self.session = session
@@ -737,8 +751,12 @@ struct NoteView: View {
         ZStack(alignment: .bottom) {
             VisualEffectBackground(material: .popover, blendingMode: .behindWindow, cornerRadius: 26)
                 .ignoresSafeArea()
-            Color.raycastGlassTint
-                .ignoresSafeArea()
+            LinearGradient(
+                colors: [Color.raycastGlassTopTint, Color.raycastGlassTint],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
 
             if !store.hasCompletedOnboarding {
                 OnboardingView(
@@ -782,6 +800,90 @@ struct NoteView: View {
                         .padding(.bottom, 14)
                         .padding(.horizontal, 14)
                         .zIndex(25)
+
+                    if ui.activeOverlay == .none {
+                        ZStack(alignment: .topLeading) {
+                            Color.clear
+                                .frame(width: containerSize.value.width, height: containerSize.value.height)
+                                .allowsHitTesting(false)
+
+                            DoneDateGlassTooltipLayer(
+                                tooltip: editorController.doneDateTooltip,
+                                containerSize: containerSize.value
+                            )
+                            .zIndex(1)
+
+                            SelectionActionGlassPillLayer(
+                                pill: editorController.selectionPill,
+                                containerSize: containerSize.value,
+                                onAction: { action in
+                                    editorController.triggerSelectionPillAction(action)
+                                }
+                            )
+                            .zIndex(2)
+
+                            LinkGlassPopoverLayer(
+                                popover: editorController.linkPopover,
+                                containerSize: containerSize.value,
+                                onHoverChanged: { hovering in
+                                    editorController.setNativeLinkPopoverHover(hovering)
+                                },
+                                onAction: { action, value in
+                                    editorController.performLinkPopoverAction(action, value: value)
+                                },
+                                onRestoreFocus: {
+                                    editorController.focus()
+                                }
+                            )
+                            .zIndex(3)
+
+                            CommentGlassPopoverLayer(
+                                popover: editorController.commentPopover,
+                                containerSize: containerSize.value,
+                                onHoverChanged: { hovering in
+                                    editorController.setNativeCommentPopoverHover(hovering)
+                                },
+                                onAction: { action, text in
+                                    editorController.performCommentPopoverAction(action, text: text)
+                                },
+                                onRestoreFocus: {
+                                    editorController.focus()
+                                }
+                            )
+                            .zIndex(4)
+
+                            WikiMentionGlassMenuLayer(
+                                menu: editorController.wikiMentionMenu,
+                                containerSize: containerSize.value,
+                                onSearchChanged: { text in
+                                    editorController.updateWikiMentionSearch(text)
+                                },
+                                onAction: { action, idx in
+                                    editorController.performWikiMentionAction(action, index: idx)
+                                },
+                                onRestoreFocus: {
+                                    editorController.focus()
+                                }
+                            )
+                            .zIndex(5)
+
+                            SlashCommandGlassMenuLayer(
+                                menu: editorController.slashMenu,
+                                containerSize: containerSize.value,
+                                onSearchChanged: { text in
+                                    editorController.updateSlashMenuSearch(text)
+                                },
+                                onAction: { action, idx in
+                                    editorController.performSlashMenuAction(action, index: idx)
+                                },
+                                onRestoreFocus: {
+                                    editorController.focus()
+                                }
+                            )
+                            .zIndex(6)
+                        }
+                        .zIndex(28)
+                    }
                 }
 
                 if ui.activeOverlay != .none {
@@ -799,6 +901,62 @@ struct NoteView: View {
                         .zIndex(50)
                 }
 
+                if ui.showLinkPrompt {
+                    Color.black.opacity(0.08)
+                        .ignoresSafeArea()
+                        .onTapGesture { ui.showLinkPrompt = false }
+                        .zIndex(60)
+
+                    VStack {
+                        Spacer()
+                        LinkInsertSheet(initialURL: ui.linkInputText) { url in
+                            editorController.execCommand("link", value: url)
+                            ui.showLinkPrompt = false
+                            editorController.focus()
+                        } onCancel: {
+                            ui.showLinkPrompt = false
+                            editorController.focus()
+                        }
+                        Spacer()
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .zIndex(61)
+                }
+
+                if ui.showRenamePrompt {
+                    Color.black.opacity(0.08)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            ui.renameErrorMessage = nil
+                            ui.showRenamePrompt = false
+                        }
+                        .zIndex(60)
+
+                    VStack {
+                        Spacer()
+                        RenameNoteSheet(
+                            initialTitle: ui.renameInputText,
+                            errorMessage: ui.renameErrorMessage
+                        ) { newTitle in
+                            let result = session.renameCurrentNote(to: newTitle)
+                            if result.success {
+                                ui.renameErrorMessage = nil
+                                ui.showRenamePrompt = false
+                                editorController.focus()
+                            } else {
+                                ui.renameErrorMessage = result.errorMessage
+                            }
+                        } onCancel: {
+                            ui.renameErrorMessage = nil
+                            ui.showRenamePrompt = false
+                            editorController.focus()
+                        }
+                        Spacer()
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .zIndex(61)
+                }
+
                 if ui.isDropTargeted {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .strokeBorder(Color.accentColor.opacity(0.65), style: StrokeStyle(lineWidth: 2, dash: [6]))
@@ -809,16 +967,44 @@ struct NoteView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: store.hasCompletedOnboarding)
+        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: ui.showLinkPrompt)
+        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: ui.showRenamePrompt)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if geo.size.width > 10 && geo.size.height > 10 {
+                            containerSize.value = geo.size
+                        }
+                    }
+                    .onChange(of: geo.size) { _, newSize in
+                        if newSize.width > 10 && newSize.height > 10 {
+                            containerSize.value = newSize
+                        }
+                    }
+            }
+        )
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.raycastCapsuleInnerGlow.opacity(0.85), lineWidth: 0.75)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.raycastGlassTopHighlight,
+                            Color.raycastGlassMidHighlight,
+                            Color.raycastGlassBottomHighlight
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.95
+                )
                 .padding(0.5)
                 .allowsHitTesting(false)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.raycastCapsuleBorder.opacity(0.8), lineWidth: 0.65)
+                .strokeBorder(Color.raycastCapsuleBorder.opacity(0.72), lineWidth: 0.65)
                 .allowsHitTesting(false)
         )
         .onAppear {
@@ -830,7 +1016,14 @@ struct NoteView: View {
             }
         }
         .onExitCommand {
-            ui.dismissOverlay()
+            if ui.showLinkPrompt {
+                ui.showLinkPrompt = false
+            } else if ui.showRenamePrompt {
+                ui.renameErrorMessage = nil
+                ui.showRenamePrompt = false
+            } else {
+                ui.dismissOverlay()
+            }
         }
         .onDrop(of: [.fileURL], isTargeted: $ui.isDropTargeted) { providers in
             handleFileDrop(providers: providers)
@@ -858,14 +1051,6 @@ struct NoteView: View {
         .onChange(of: store.language) { _, _ in
             editorController.setLocale(L10n.languageCode)
         }
-        .sheet(isPresented: $ui.showLinkPrompt) {
-            LinkInsertSheet(initialURL: ui.linkInputText) { url in
-                editorController.execCommand("link", value: url)
-                ui.showLinkPrompt = false
-            } onCancel: {
-                ui.showLinkPrompt = false
-            }
-        }
     }
 
     /// 绑定全部窗口级真实快捷键与调试回调
@@ -876,6 +1061,10 @@ struct NoteView: View {
 
         session.editorController.onToggleCommandPalette = {
             uiRef.toggle(.commands)
+        }
+        session.editorController.onRequestPickImage = {
+            uiRef.dismissOverlay()
+            pickImageToInsert()
         }
 
         session.onWindowShortcut = { shortcut in
@@ -910,7 +1099,7 @@ struct NoteView: View {
                 return true
             case .openInNewWindow:
                 if let current = sessionRef.currentNote {
-                    sessionRef.onOpenInNewWindow?(current)
+                    sessionRef.onOpenInNewWindow?(current, nil)
                     uiRef.dismissOverlay()
                     return true
                 }
@@ -939,6 +1128,32 @@ struct NoteView: View {
             case .copyPath:
                 if sessionRef.currentNote != nil {
                     sessionRef.copyPathToPasteboard()
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .toggleSlashMenu:
+                if sessionRef.currentNote != nil {
+                    uiRef.dismissOverlay()
+                    sessionRef.editorController.openSlashMenu()
+                    return true
+                }
+                return false
+            case .toggleWikiLinkMenu:
+                if sessionRef.currentNote != nil {
+                    uiRef.dismissOverlay()
+                    sessionRef.editorController.openWikiLinkMenu()
+                    return true
+                }
+                return false
+            case .navigateBack:
+                if sessionRef.navigateBack() {
+                    uiRef.dismissOverlay()
+                    return true
+                }
+                return false
+            case .navigateForward:
+                if sessionRef.navigateForward() {
                     uiRef.dismissOverlay()
                     return true
                 }
@@ -1007,6 +1222,13 @@ struct NoteView: View {
                     ui.dismissOverlay()
                 } onOpenNotesList: {
                     ui.toggle(.notes)
+                } onRenameNote: {
+                    ui.dismissOverlay()
+                    if let current = session.currentNote {
+                        ui.renameInputText = current.displayTitle
+                        ui.renameErrorMessage = nil
+                        ui.showRenamePrompt = true
+                    }
                 } onCheckUpdates: {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
                         ui.activeOverlay = .update
@@ -1015,8 +1237,8 @@ struct NoteView: View {
                         UpdateManager.shared.checkForUpdates(userInitiated: true)
                     }
                 }
-                .padding(.top, 108)
-                .padding(.horizontal, 28)
+                .padding(.top, 64)
+                .padding(.horizontal, 24)
                 Spacer()
             }
 
@@ -1025,8 +1247,8 @@ struct NoteView: View {
                 PinnedNotesPanel(session: session, store: store) {
                     ui.dismissOverlay()
                 }
-                .padding(.top, 108)
-                .padding(.horizontal, 28)
+                .padding(.top, 64)
+                .padding(.horizontal, 24)
                 Spacer()
             }
 
@@ -1044,10 +1266,10 @@ struct NoteView: View {
             VStack {
                 Spacer()
                 HStack {
-                    FloatingGlassCard(cornerRadius: 18) {
+                    LiquidGlassMenuCard(cornerRadius: 18) {
                         VStack(spacing: 2) {
                             RaycastFormatMenuRow(
-                                iconText: "H",
+                                iconText: "H1",
                                 title: L10n.t("一级标题", "Heading 1"),
                                 keys: ["⌥", "⌘", "1"],
                                 isSelected: editorController.selectionState.h1
@@ -1056,7 +1278,7 @@ struct NoteView: View {
                                 ui.dismissOverlay()
                             }
                             RaycastFormatMenuRow(
-                                iconText: "H",
+                                iconText: "H2",
                                 title: L10n.t("二级标题", "Heading 2"),
                                 keys: ["⌥", "⌘", "2"],
                                 isSelected: editorController.selectionState.h2
@@ -1065,7 +1287,7 @@ struct NoteView: View {
                                 ui.dismissOverlay()
                             }
                             RaycastFormatMenuRow(
-                                iconText: "H",
+                                iconText: "H3",
                                 title: L10n.t("三级标题", "Heading 3"),
                                 keys: ["⌥", "⌘", "3"],
                                 isSelected: editorController.selectionState.h3
@@ -1075,10 +1297,10 @@ struct NoteView: View {
                             }
                         }
                         .padding(7)
-                        .frame(width: 236)
+                        .frame(width: 224)
                     }
                     .padding(.leading, 22)
-                    .padding(.bottom, 60)
+                    .padding(.bottom, 62)
                     Spacer()
                 }
             }
@@ -1087,7 +1309,7 @@ struct NoteView: View {
             VStack {
                 Spacer()
                 HStack {
-                    FloatingGlassCard(cornerRadius: 18) {
+                    LiquidGlassMenuCard(cornerRadius: 18) {
                         VStack(spacing: 2) {
                             RaycastFormatMenuRow(
                                 iconText: "B",
@@ -1128,10 +1350,10 @@ struct NoteView: View {
                             }
                         }
                         .padding(7)
-                        .frame(width: 236)
+                        .frame(width: 224)
                     }
                     .padding(.leading, 60)
-                    .padding(.bottom, 60)
+                    .padding(.bottom, 62)
                     Spacer()
                 }
             }
@@ -1141,7 +1363,7 @@ struct NoteView: View {
                 Spacer()
                 HStack {
                     Spacer()
-                    FloatingGlassCard(cornerRadius: 18) {
+                    LiquidGlassMenuCard(cornerRadius: 18) {
                         VStack(spacing: 2) {
                             RaycastFormatMenuRow(
                                 sfSymbol: "checkmark.circle",
@@ -1172,10 +1394,10 @@ struct NoteView: View {
                             }
                         }
                         .padding(7)
-                        .frame(width: 236)
+                        .frame(width: 224)
                     }
                     .padding(.trailing, 48)
-                    .padding(.bottom, 60)
+                    .padding(.bottom, 62)
                 }
             }
 
@@ -1236,7 +1458,24 @@ struct NoteView: View {
             }
             .opacity(chromeVisible ? 0.96 : 0.62)
             .padding(.horizontal, 128)
-            .help(L10n.t("点击查看每日任务日历统计", "Click to view daily task calendar"))
+            .help(L10n.t("点击查看每日任务日历统计（右键可重命名）", "Click for task calendar (right-click to rename)"))
+            .contextMenu {
+                if let current = session.currentNote {
+                    Button(L10n.t("重命名笔记…", "Rename Note…")) {
+                        ui.dismissOverlay()
+                        ui.renameInputText = current.displayTitle
+                        ui.renameErrorMessage = nil
+                        ui.showRenamePrompt = true
+                    }
+                    Divider()
+                    Button(L10n.t("在 Obsidian 中打开", "Open in Obsidian")) {
+                        session.openInObsidian()
+                    }
+                    Button(L10n.t("在访达中显示", "Reveal in Finder")) {
+                        session.revealInFinder()
+                    }
+                }
+            }
 
             // 右上角通透胶囊（⌘ / 笔记列表 / +）
             HStack {
@@ -1258,8 +1497,8 @@ struct NoteView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 36)
+                .padding(.horizontal, 5)
+                .frame(height: 38)
                 .modifier(RaycastLiquidGlassCapsule(interactive: false))
                 .padding(.trailing, 14)
                 .opacity(chromeVisible ? 1.0 : 0.0)
@@ -1354,12 +1593,14 @@ struct NoteView: View {
                     }
                 } label: {
                     Label(L10n.t("选择 Obsidian 笔记 (.md)", "Pick Obsidian Notes (.md)"), systemImage: "doc.badge.plus")
-                        .font(.custom("PingFang SC", size: 13).weight(.medium))
+                        .font(.custom("PingFang SC", size: 13).weight(.semibold))
+                        .foregroundStyle(Color.white)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 8.5)
+                        .background(Capsule().fill(Color.accentColor))
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .buttonStyle(.plain)
 
                 Button {
                     store.createNewMarkdownFile { created in
@@ -1370,10 +1611,13 @@ struct NoteView: View {
                 } label: {
                     Text(L10n.t("新建今日笔记", "New Daily Note"))
                         .font(.custom("PingFang SC", size: 13).weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
+                        .foregroundStyle(Color.primary.opacity(0.86))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8.5)
+                        .modifier(RaycastLiquidGlassCapsule(interactive: true))
+                        .contentShape(Capsule())
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
             }
             .padding(.top, 4)
 
@@ -1500,7 +1744,7 @@ struct NoteView: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 6)
         .frame(height: 39)
         .modifier(RaycastLiquidGlassCapsule(interactive: false))
     }
@@ -1512,9 +1756,9 @@ struct NoteView: View {
                 ui.showFormatBar = false
             }
         } label: {
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Color.raycastIcon)
+            Image(systemName: "xmark")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Color.primary.opacity(0.76))
                 .frame(width: 39, height: 39)
                 .contentShape(Circle())
                 .modifier(RaycastLiquidGlassCircle(interactive: true))
@@ -1523,19 +1767,20 @@ struct NoteView: View {
         .help(L10n.t("隐藏格式工具栏", "Hide formatting bar"))
     }
 
-    private var bottomFloatingToolbar: some View {
-        Group {
-            if ui.showFormatBar {
+    @ViewBuilder
+    private var formatBarGroupRow: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 8) {
                 GeometryReader { geo in
                     if geo.size.width >= 402 {
                         ZStack {
                             formatBarCapsule
-                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
                             if chromeVisible {
                                 HStack {
                                     Spacer(minLength: 0)
                                     closeFormatBarButton
-                                        .transition(.opacity)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.90)))
                                 }
                             }
                         }
@@ -1544,20 +1789,57 @@ struct NoteView: View {
                         HStack(spacing: 8) {
                             Spacer(minLength: 0)
                             formatBarCapsule
-                                .transition(.move(edge: .trailing).combined(with: .opacity))
+                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
                             if chromeVisible {
                                 closeFormatBarButton
-                                    .transition(.opacity)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.90)))
                             }
                             Spacer(minLength: 0)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
-                .frame(height: 39)
+            }
+        } else {
+            GeometryReader { geo in
+                if geo.size.width >= 402 {
+                    ZStack {
+                        formatBarCapsule
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                        if chromeVisible {
+                            HStack {
+                                Spacer(minLength: 0)
+                                closeFormatBarButton
+                                    .transition(.opacity)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
+                        formatBarCapsule
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                        if chromeVisible {
+                            closeFormatBarButton
+                                .transition(.opacity)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    private var bottomFloatingToolbar: some View {
+        Group {
+            if ui.showFormatBar {
+                formatBarGroupRow
+                    .frame(height: 39)
             } else {
                 ZStack {
-                    // 底部居中字数/字符数统计（点击切换，悬停弹出白色胶囊提示）
+                    // 底部居中字数/字符数统计（点击切换，悬停弹出原生 Liquid Glass 胶囊提示）
                     Button {
                         ui.showCharCount.toggle()
                     } label: {
@@ -1567,10 +1849,11 @@ struct NoteView: View {
                                 : L10n.t("\(editorController.wordCount) 字", "\(editorController.wordCount) words")
                         )
                             .font(.custom("PingFang SC", size: 12.5).weight(.medium))
-                            .foregroundStyle(Color.raycastTitle.opacity(ui.isStatsHovered ? 0.92 : 0.66))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.raycastTitle.opacity(ui.isStatsHovered ? 0.94 : 0.68))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .contentShape(Rectangle())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .onHover { hovering in
@@ -1581,27 +1864,15 @@ struct NoteView: View {
                     .overlay(alignment: .top) {
                         if ui.isStatsHovered {
                             Text(L10n.t("切换字符数和单词数统计", "Toggle word & character count"))
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.primary.opacity(0.90))
                                 .fixedSize()
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(.ultraThinMaterial)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .fill(Color.raycastPanelFill)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.7)
-                                        )
-                                        .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 3)
-                                )
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5.5)
+                                .modifier(RaycastLiquidGlassCapsule(interactive: false))
                                 .offset(y: -36)
                                 .allowsHitTesting(false)
-                                .transition(.opacity.combined(with: .offset(y: 3)))
+                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
                         }
                     }
 
@@ -1633,9 +1904,9 @@ struct NoteView: View {
 
     private var toolbarDivider: some View {
         Rectangle()
-            .fill(Color.raycastCapsuleBorder)
-            .frame(width: 1, height: 15)
-            .padding(.horizontal, 4)
+            .fill(Color.primary.opacity(0.13))
+            .frame(width: 0.5, height: 14)
+            .padding(.horizontal, 3.5)
     }
 
     private func pickImageToInsert() {
@@ -1764,16 +2035,21 @@ private struct TopCapsuleButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(Color.raycastIcon)
-                .frame(width: 31, height: 28)
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(hover.value ? 0.96 : 0.80))
+                .frame(width: 31, height: 30)
                 .background(
                     Capsule()
-                        .fill(hover.value ? Color.primary.opacity(0.07) : Color.clear)
+                        .fill(hover.value ? Color.primary.opacity(0.085) : Color.clear)
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .onHover { hover.value = $0 }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hover.value = hovering
+            }
+        }
         .help(helpText)
     }
 }
@@ -1790,21 +2066,30 @@ private struct DropdownToolbarButton<Content: View>: View {
             HStack(spacing: 3) {
                 label()
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .opacity(0.80)
+                    .font(.system(size: 8.5, weight: .bold))
+                    .opacity(0.75)
             }
             .fixedSize()
             .foregroundStyle(isActive ? Color.raycastToolbarIconActive : Color.raycastToolbarIcon)
-            .frame(height: 30)
-            .padding(.horizontal, 5.5)
+            .frame(height: 31)
+            .padding(.horizontal, 8)
             .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+                Capsule()
+                    .fill(
+                        isActive
+                            ? Color.primary.opacity(0.10)
+                            : (hover.value ? Color.primary.opacity(0.065) : Color.clear)
+                    )
             )
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .onHover { hover.value = $0 }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hover.value = hovering
+            }
+        }
         .help(helpText)
     }
 }
@@ -1820,15 +2105,24 @@ private struct FormatIconButton<Content: View>: View {
         Button(action: action) {
             icon()
                 .foregroundStyle(isActive ? Color.raycastToolbarIconActive : Color.raycastToolbarIcon)
-                .frame(width: 29, height: 30)
+                .frame(width: 31, height: 31)
                 .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+                    Capsule()
+                        .fill(
+                            isActive
+                                ? Color.primary.opacity(0.10)
+                                : (hover.value ? Color.primary.opacity(0.065) : Color.clear)
+                        )
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .onHover { hover.value = $0 }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hover.value = hovering
+            }
+        }
         .help(helpText)
     }
 }
@@ -1844,40 +2138,64 @@ private struct RaycastFormatMenuRow: View {
 
     @StateObject private var hover = LocalState(false)
 
+    private var shortcutDisplay: String {
+        keys.joined(separator: " ")
+    }
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Group {
                     if let iconText {
                         Text(iconText)
-                            .font(.system(size: 15, weight: .bold, design: italicIcon ? .serif : .default))
+                            .font(.system(size: iconText.count > 1 ? 12.5 : 14.5, weight: .bold, design: italicIcon ? .serif : .rounded))
                             .italic(italicIcon)
                     } else if let sfSymbol {
                         Image(systemName: sfSymbol)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                     }
                 }
-                .foregroundStyle(Color.raycastIcon)
-                .frame(width: 20, alignment: .center)
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(hover.value ? 0.94 : 0.74))
+                .frame(width: 22, alignment: .center)
 
                 Text(title)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 13.5, weight: isSelected || hover.value ? .medium : .regular))
+                    .foregroundStyle(Color.primary.opacity(hover.value || isSelected ? 0.96 : 0.88))
 
                 Spacer(minLength: 10)
 
-                ShortcutKeycaps(keys: keys)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                if !keys.isEmpty {
+                    Text(shortcutDisplay)
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.primary.opacity(hover.value ? 0.66 : 0.42))
+                        .tracking(0.3)
+                        .fixedSize()
+                }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(hover.value ? Color.raycastPanelHighlightRow : (isSelected ? Color.primary.opacity(0.05) : Color.clear))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(
+                        hover.value
+                            ? Color.raycastPanelHighlightRow
+                            : (isSelected ? Color.accentColor.opacity(0.09) : Color.clear)
+                    )
             )
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
-        .onHover { hover.value = $0 }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.11)) {
+                hover.value = hovering
+            }
+        }
     }
 }
 
@@ -1899,6 +2217,7 @@ private struct CommandPalettePanel: View {
     @ObservedObject private var updater = UpdateManager.shared
     let onDismiss: () -> Void
     let onOpenNotesList: () -> Void
+    let onRenameNote: () -> Void
     let onCheckUpdates: () -> Void
 
     @StateObject private var query = LocalState("")
@@ -1963,6 +2282,16 @@ private struct CommandPalettePanel: View {
         if let current = session.currentNote {
             list.append(contentsOf: [
                 CommandActionItem(
+                    id: "rename-note",
+                    icon: "pencil",
+                    title: L10n.t("重命名当前笔记（同步更新 Obsidian）", "Rename Current Note (Sync Obsidian)"),
+                    keywords: "rename title filename 重命名 改名 标题 文件名",
+                    keys: [],
+                    group: 1
+                ) {
+                    onRenameNote()
+                },
+                CommandActionItem(
                     id: "new-window",
                     icon: "macwindow.badge.plus",
                     title: L10n.t("在独立新窗口打开此笔记", "Open in New Window"),
@@ -1970,7 +2299,7 @@ private struct CommandPalettePanel: View {
                     keys: ["⇧", "⌘", "N"],
                     group: 1
                 ) {
-                    session.onOpenInNewWindow?(current)
+                    session.onOpenInNewWindow?(current, nil)
                     onDismiss()
                 },
                 CommandActionItem(
@@ -2164,10 +2493,14 @@ private struct CommandPalettePanel: View {
     }
 
     var body: some View {
-        FloatingGlassCard(cornerRadius: 22) {
+        LiquidGlassMenuCard(cornerRadius: 22) {
             VStack(spacing: 0) {
-                // 顶部自动聚焦搜索框（对齐图 3 宽松留白）
-                HStack(spacing: 8) {
+                // 顶部自动聚焦搜索框（搜索图标 + 轻透无框输入 + 一键清空）
+                HStack(spacing: 9) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.primary.opacity(0.46))
+
                     AutoFocusSearchField(
                         placeholder: L10n.t("搜索操作…", "Search commands…"),
                         text: $query.value,
@@ -2190,32 +2523,55 @@ private struct CommandPalettePanel: View {
                         onCancel: onDismiss
                     )
                     .frame(height: 22)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
 
-                Divider()
-                    .opacity(0.45)
+                    if !query.value.isEmpty {
+                        Button {
+                            query.value = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(Color.primary.opacity(0.36))
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 10)
 
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(spacing: 2) {
-                            ForEach(Array(filteredActions.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 && filteredActions[idx - 1].group != item.group {
-                                    Divider()
-                                        .opacity(0.42)
-                                        .padding(.vertical, 5)
-                                        .padding(.horizontal, 10)
+                            if filteredActions.isEmpty {
+                                Text(L10n.t("未找到匹配的操作", "No matching commands"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(Color.primary.opacity(0.42))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 28)
+                            } else {
+                                ForEach(Array(filteredActions.enumerated()), id: \.element.id) { idx, item in
+                                    if idx > 0 && filteredActions[idx - 1].group != item.group {
+                                        Rectangle()
+                                            .fill(Color.primary.opacity(0.07))
+                                            .frame(height: 0.5)
+                                            .padding(.vertical, 6)
+                                            .padding(.horizontal, 10)
+                                    }
+                                    CommandPaletteRow(
+                                        icon: item.icon,
+                                        title: item.title,
+                                        keys: item.keys,
+                                        isHighlighted: idx == selectedIndex.value,
+                                        onHover: { selectedIndex.value = idx },
+                                        action: item.action
+                                    )
+                                    .id(item.id)
                                 }
-                                CommandPaletteRow(
-                                    icon: item.icon,
-                                    title: item.title,
-                                    keys: item.keys,
-                                    isHighlighted: idx == selectedIndex.value,
-                                    onHover: { selectedIndex.value = idx },
-                                    action: item.action
-                                )
-                                .id(item.id)
                             }
                         }
                         .padding(8)
@@ -2233,37 +2589,33 @@ private struct CommandPalettePanel: View {
                     }
                 }
 
-                Divider()
-                    .opacity(0.45)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 10)
 
-                // 底部设置区：字体大小 (100% / 120% / 150%) + 全局呼出快捷键
-                VStack(spacing: 8) {
+                // 底部设置区：Liquid Glass 胶囊分段字号 + 胶囊快捷键录制
+                VStack(spacing: 9) {
                     HStack(spacing: 8) {
                         Image(systemName: "textformat.size")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.56))
+                            .frame(width: 18, alignment: .center)
                         Text(L10n.t("字体大小", "Font Size"))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.72))
                         Spacer()
-                        Picker("", selection: $store.fontScale) {
-                            ForEach(AppFontScale.allCases) { scale in
-                                Text(scale.label).tag(scale)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: 158)
-                        .controlSize(.small)
+                        GlassFontScaleSegmented(selection: $store.fontScale)
                     }
 
                     HStack(spacing: 8) {
                         Image(systemName: "keyboard")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.56))
+                            .frame(width: 18, alignment: .center)
                         Text(L10n.t("全局呼出快捷键", "Global Hotkey"))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.72))
                         Spacer()
                         HotkeyRecorderButton(
                             config: $store.hotkeyConfig,
@@ -2271,14 +2623,83 @@ private struct CommandPalettePanel: View {
                         )
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 11)
             }
-            .frame(maxWidth: 336)
+            .frame(maxWidth: 340)
         }
         .onChange(of: query.value) { _, _ in
             selectedIndex.value = 0
         }
+    }
+}
+
+/// 原生 Liquid Glass 悬浮菜单大卡片（macOS 26+ 原生 .glassEffect；macOS 14–15 高透毛玻璃降级）
+private struct LiquidGlassMenuCard<Content: View>: View {
+    var cornerRadius: CGFloat = 22
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            content()
+                .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            FloatingGlassCard(cornerRadius: cornerRadius) {
+                content()
+            }
+        }
+    }
+}
+
+/// Liquid Glass 胶囊分段字号选择器（滑块弹簧过渡，告别笨重传统分段框）
+private struct GlassFontScaleSegmented: View {
+    @Binding var selection: AppFontScale
+    @Namespace private var thumbNS
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(AppFontScale.allCases) { scale in
+                let isSelected = selection == scale
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        selection = scale
+                    }
+                } label: {
+                    Text(scale.label)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? Color.primary.opacity(0.94) : Color.primary.opacity(0.56))
+                        .frame(minWidth: 46, minHeight: 22)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(Color(nsColor: NSColor(name: nil) { appearance in
+                                        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                                            return NSColor(calibratedWhite: 1.0, alpha: 0.20)
+                                        } else {
+                                            return NSColor(calibratedWhite: 1.0, alpha: 0.84)
+                                        }
+                                    }))
+                                    .shadow(color: Color.black.opacity(0.08), radius: 3, x: 0, y: 1)
+                                    .matchedGeometryEffect(id: "fontScaleThumb", in: thumbNS)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2.5)
+        .background(
+            Capsule()
+                .fill(Color(nsColor: NSColor(name: nil) { appearance in
+                    if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                        return NSColor(calibratedWhite: 1.0, alpha: 0.08)
+                    } else {
+                        return NSColor(calibratedWhite: 0.0, alpha: 0.055)
+                    }
+                }))
+        )
     }
 }
 
@@ -2290,33 +2711,41 @@ private struct CommandPaletteRow: View {
     let onHover: () -> Void
     let action: () -> Void
 
+    private var shortcutDisplay: String {
+        keys.joined(separator: " ")
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 11) {
+            HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 14.5, weight: .medium))
-                    .foregroundStyle(Color.raycastIcon)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(isHighlighted ? Color.primary.opacity(0.95) : Color.primary.opacity(0.72))
                     .frame(width: 22, alignment: .center)
 
                 Text(title)
-                    .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 13.5, weight: isHighlighted ? .medium : .regular))
+                    .foregroundStyle(Color.primary.opacity(isHighlighted ? 0.96 : 0.88))
                     .lineLimit(1)
 
                 Spacer(minLength: 8)
 
                 if !keys.isEmpty {
-                    ShortcutKeycaps(keys: keys)
+                    Text(shortcutDisplay)
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(Color.primary.opacity(isHighlighted ? 0.68 : 0.44))
+                        .tracking(0.3)
+                        .fixedSize()
                 }
             }
             .padding(.horizontal, 11)
-            .padding(.vertical, 8.5)
+            .padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
-                    .animation(.easeOut(duration: 0.12), value: isHighlighted)
+                    .animation(.easeOut(duration: 0.11), value: isHighlighted)
             )
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { inside in
@@ -2426,10 +2855,14 @@ private struct PinnedNotesPanel: View {
         let pCount = pinnedNotes.count
         let rCount = regularPinnedNotes.count
 
-        FloatingGlassCard(cornerRadius: 22) {
+        LiquidGlassMenuCard(cornerRadius: 22) {
             VStack(spacing: 0) {
                 // 顶部搜索框
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.primary.opacity(0.46))
+
                     AutoFocusSearchField(
                         placeholder: L10n.t("搜索笔记…", "Search notes…"),
                         text: $search.value,
@@ -2452,12 +2885,26 @@ private struct PinnedNotesPanel: View {
                         onCancel: onDismiss
                     )
                     .frame(height: 22)
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
 
-                Divider()
-                    .opacity(0.45)
+                    if !search.value.isEmpty {
+                        Button {
+                            search.value = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(Color.primary.opacity(0.36))
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 10)
 
                 if entries.isEmpty {
                     VStack(spacing: 10) {
@@ -2490,8 +2937,8 @@ private struct PinnedNotesPanel: View {
                                 ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
                                     if idx == 0 && pCount > 0 {
                                         Text(L10n.t("已置顶", "Pinned"))
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(Color.primary.opacity(0.46))
                                             .padding(.horizontal, 12)
                                             .padding(.top, 8)
                                             .padding(.bottom, 4)
@@ -2499,14 +2946,15 @@ private struct PinnedNotesPanel: View {
 
                                     if idx == pCount && rCount > 0 {
                                         if pCount > 0 {
-                                            Divider()
-                                                .opacity(0.45)
+                                            Rectangle()
+                                                .fill(Color.primary.opacity(0.07))
+                                                .frame(height: 0.5)
                                                 .padding(.vertical, 6)
                                                 .padding(.horizontal, 10)
                                         }
                                         Text(L10n.t("已固定", "Saved"))
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(Color.primary.opacity(0.46))
                                             .padding(.horizontal, 12)
                                             .padding(.top, pCount == 0 ? 8 : 2)
                                             .padding(.bottom, 4)
@@ -2514,18 +2962,19 @@ private struct PinnedNotesPanel: View {
 
                                     if idx == pCount + rCount && !filteredFolderNotes.isEmpty {
                                         if pCount > 0 || rCount > 0 {
-                                            Divider()
-                                                .opacity(0.45)
+                                            Rectangle()
+                                                .fill(Color.primary.opacity(0.07))
+                                                .frame(height: 0.5)
                                                 .padding(.vertical, 6)
                                                 .padding(.horizontal, 10)
                                         }
                                         HStack(spacing: 5) {
                                             Image(systemName: "folder")
-                                                .font(.system(size: 10.5, weight: .medium))
+                                                .font(.system(size: 10.5, weight: .semibold))
                                             Text(L10n.t("\(store.newNoteDirectoryName) 文件夹（\(filteredFolderNotes.count)）", "\(store.newNoteDirectoryName) (\(filteredFolderNotes.count))"))
-                                                .font(.system(size: 11.5, weight: .medium))
+                                                .font(.system(size: 11, weight: .semibold))
                                         }
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(Color.primary.opacity(0.46))
                                         .padding(.horizontal, 12)
                                         .padding(.top, (pCount == 0 && rCount == 0) ? 8 : 2)
                                         .padding(.bottom, 4)
@@ -2545,7 +2994,7 @@ private struct PinnedNotesPanel: View {
                                             },
                                             onTogglePinTop: { store.togglePinTop(note) },
                                             onOpenNewWindow: {
-                                                session.onOpenInNewWindow?(note)
+                                                session.onOpenInNewWindow?(note, nil)
                                                 onDismiss()
                                             },
                                             onMoveUp: { store.moveUp(note) },
@@ -2574,7 +3023,7 @@ private struct PinnedNotesPanel: View {
                                             },
                                             onOpenNewWindow: {
                                                 let target = PinnedNote(url: item.url, isPinnedTop: false)
-                                                session.onOpenInNewWindow?(target)
+                                                session.onOpenInNewWindow?(target, nil)
                                                 onDismiss()
                                             }
                                         )
@@ -2600,43 +3049,43 @@ private struct PinnedNotesPanel: View {
                     }
                 }
 
-                Divider()
-                    .opacity(0.45)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 10)
 
-                HStack {
-                    Button {
+                HStack(spacing: 8) {
+                    NotesFooterCapsuleButton(
+                        title: L10n.t("固定已有笔记", "Pin Existing Note"),
+                        systemImage: "plus",
+                        emphasized: true
+                    ) {
                         onDismiss()
                         store.pickMarkdownFiles { added in
                             if let first = added.first {
                                 session.selectNote(first)
                             }
                         }
-                    } label: {
-                        Label(L10n.t("固定已有笔记", "Pin Existing Note"), systemImage: "plus")
-                            .font(.system(size: 12.5, weight: .medium))
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.primary)
 
                     Spacer()
 
-                    Button {
+                    NotesFooterCapsuleButton(
+                        title: L10n.t("新建日期笔记", "New Daily Note"),
+                        systemImage: "square.and.pencil",
+                        emphasized: false
+                    ) {
                         onDismiss()
                         if let created = store.createTodayDatedNote() {
                             session.selectNote(created)
                             session.editorController.focus(toEnd: true)
                         }
-                    } label: {
-                        Label(L10n.t("新建日期笔记", "New Daily Note"), systemImage: "square.and.pencil")
-                            .font(.system(size: 12.5))
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
             }
-            .frame(maxWidth: 336)
+            .frame(maxWidth: 340)
         }
         .onAppear {
             reloadPinnedMetaCache()
@@ -2651,6 +3100,35 @@ private struct PinnedNotesPanel: View {
         }
         .onChange(of: search.value) { _, _ in
             selectedIndex.value = 0
+        }
+    }
+}
+
+private struct NotesFooterCapsuleButton: View {
+    let title: String
+    let systemImage: String
+    var emphasized: Bool = false
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.system(size: 12, weight: emphasized ? .semibold : .medium))
+                .foregroundStyle(Color.primary.opacity(emphasized ? (hover.value ? 0.96 : 0.84) : (hover.value ? 0.86 : 0.62)))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(hover.value ? Color.primary.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hover.value = hovering
+            }
         }
     }
 }
@@ -2725,10 +3203,11 @@ private struct FolderNoteRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9.5)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
+                .animation(.easeOut(duration: 0.11), value: isHighlighted)
         )
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onHover { inside in
             hover.value = inside
             if inside { onHover() }
@@ -2825,10 +3304,11 @@ private struct PinnedNoteRow: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
+                .animation(.easeOut(duration: 0.11), value: isHighlighted)
         )
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onHover { inside in
             hover.value = inside
             if inside { onHover() }
@@ -2990,20 +3470,13 @@ private struct CalendarTaskPanel: View {
     }
 
     var body: some View {
-        FloatingGlassCard(cornerRadius: 22) {
+        LiquidGlassMenuCard(cornerRadius: 22) {
             VStack(spacing: 0) {
                 // 顶行：<  December 2026  >
                 HStack {
-                    Button {
+                    CalendarChevronButton(systemName: "chevron.left") {
                         state.shiftMonth(by: -1)
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(Color.raycastIcon.opacity(0.75))
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
 
                     Spacer()
 
@@ -3013,59 +3486,58 @@ private struct CalendarTaskPanel: View {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             if L10n.isChinese {
                                 Text(monthHeaderParts.year)
-                                    .font(.custom("PingFang SC", size: 14).weight(.regular))
-                                    .foregroundStyle(.secondary)
+                                    .font(.custom("PingFang SC", size: 13.5).weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.primary.opacity(0.52))
                                 Text(monthHeaderParts.month)
-                                    .font(.custom("PingFang SC", size: 17).weight(.semibold))
-                                    .foregroundStyle(.primary)
+                                    .font(.custom("PingFang SC", size: 16.5).weight(.semibold))
+                                    .foregroundStyle(Color.primary.opacity(0.94))
                             } else {
                                 Text(monthHeaderParts.month)
-                                    .font(.custom("PingFang SC", size: 17).weight(.semibold))
-                                    .foregroundStyle(.primary)
+                                    .font(.custom("PingFang SC", size: 16.5).weight(.semibold))
+                                    .foregroundStyle(Color.primary.opacity(0.94))
                                 Text(monthHeaderParts.year)
-                                    .font(.custom("PingFang SC", size: 14).weight(.regular))
-                                    .foregroundStyle(.secondary)
+                                    .font(.custom("PingFang SC", size: 13.5).weight(.medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.primary.opacity(0.52))
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .help(L10n.t("点击回到今天", "Jump to today"))
 
                     Spacer()
 
-                    Button {
+                    CalendarChevronButton(systemName: "chevron.right") {
                         state.shiftMonth(by: 1)
-                    } label: {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(Color.raycastIcon.opacity(0.75))
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
+                .padding(.horizontal, 14)
+                .padding(.top, 13)
+                .padding(.bottom, 9)
 
                 // 星期表头
                 LazyVGrid(columns: columns, spacing: 4) {
                     ForEach(Array(weekdays.enumerated()), id: \.offset) { _, wd in
                         Text(wd)
-                            .font(.custom("PingFang SC", size: 12).weight(.medium))
-                            .foregroundStyle(.secondary.opacity(0.82))
-                            .frame(height: 22)
+                            .font(.custom("PingFang SC", size: 11.5).weight(.semibold))
+                            .foregroundStyle(Color.primary.opacity(0.46))
+                            .frame(height: 20)
                     }
                 }
                 .padding(.horizontal, 16)
 
-                Divider()
-                    .opacity(0.42)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(height: 0.5)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 6)
 
-                // 极简小圆点日期网格（默认关闭角标数字；点击某天时在左上/右上柔和平滑浮现新增与完成数字）
-                LazyVGrid(columns: columns, spacing: 8) {
+                // 极简小圆点日期网格（扁平平铺在玻璃层，选中柔和高亮）
+                LazyVGrid(columns: columns, spacing: 7) {
                     ForEach(Array(monthDays.enumerated()), id: \.offset) { _, dateOpt in
                         if let date = dateOpt {
                             let key = CalendarStatsEngine.dateKey(from: date)
@@ -3094,8 +3566,10 @@ private struct CalendarTaskPanel: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
 
-                Divider()
-                    .opacity(0.42)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 12)
 
                 // 选中日期的统计胶囊（可点击筛选）与明细列表
                 VStack(alignment: .leading, spacing: 9) {
@@ -3156,12 +3630,12 @@ private struct CalendarTaskPanel: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(visibleNotes) { note in
                                     CalendarNotePreviewRow(item: note) {
-                                        openSourceNote(note.sourceURL)
+                                        openFromCalendar(url: note.sourceURL, targetTask: nil)
                                     }
                                 }
                                 ForEach(visibleItems) { item in
                                     CalendarTaskPreviewRow(item: item) {
-                                        openSourceNote(item.sourceURL)
+                                        openFromCalendar(url: item.sourceURL, targetTask: item)
                                     }
                                 }
                             }
@@ -3179,15 +3653,35 @@ private struct CalendarTaskPanel: View {
         }
     }
 
-    private func openSourceNote(_ url: URL) {
-        let stdPath = url.standardizedFileURL.path
-        if let existing = store.notes.first(where: { $0.fileURL.standardizedFileURL.path == stdPath }) {
-            session.selectNote(existing)
-        } else {
-            let transient = PinnedNote(url: url.standardizedFileURL, isPinnedTop: false)
-            session.selectNote(transient)
-        }
+    private func openFromCalendar(url: URL, targetTask: CalendarTaskItem?) {
+        session.openFromCalendar(url: url, targetTask: targetTask)
         onDismiss()
+    }
+}
+
+private struct CalendarChevronButton: View {
+    let systemName: String
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.primary.opacity(hover.value ? 0.92 : 0.62))
+                .frame(width: 28, height: 28)
+                .background(
+                    Circle()
+                        .fill(hover.value ? Color.primary.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hover.value = hovering
+            }
+        }
     }
 }
 
@@ -3274,19 +3768,15 @@ private struct CalendarDayCell: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 38)
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(cellBackground)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor.opacity(0.62) : (isToday ? Color.primary.opacity(0.12) : Color.clear),
-                            lineWidth: isSelected ? 1.2 : 0.8
+                            isSelected ? Color.accentColor.opacity(0.45) : Color.clear,
+                            lineWidth: 1.0
                         )
-                )
-                .shadow(
-                    color: isSelected ? Color.black.opacity(0.06) : Color.clear,
-                    radius: 4, x: 0, y: 1.5
                 )
 
                 // 左上角柔和新增数字角标（默认关闭，仅点击选中且 > 0 时轻盈弹出）
@@ -3322,13 +3812,13 @@ private struct CalendarDayCell: View {
 
     private var cellBackground: Color {
         if isSelected {
-            return Color.calendarSelectedCellFill
+            return Color.accentColor.opacity(0.14)
         }
         if isToday {
-            return Color.primary.opacity(0.055)
+            return Color.primary.opacity(0.075)
         }
         if hover.value {
-            return Color.primary.opacity(0.05)
+            return Color.primary.opacity(0.055)
         }
         return Color.clear
     }
@@ -3409,6 +3899,7 @@ private struct CalendarNotePreviewRow: View {
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 4.5)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
@@ -3471,6 +3962,7 @@ private struct CalendarTaskPreviewRow: View {
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 4.5)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
@@ -3521,23 +4013,24 @@ struct HotkeyRecorderButton: View {
             } label: {
                 Text(isRecording ? L10n.t("请按组合键…", "Press shortcut…") : config.displayString)
                     .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
+                    .foregroundStyle(isRecording ? Color.accentColor : Color.primary.opacity(0.84))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        Capsule()
                             .fill(
                                 isRecording
                                     ? Color.accentColor.opacity(0.16)
-                                    : (store.hotkeyRegistrationFailed ? Color(red: 0.90, green: 0.32, blue: 0.24).opacity(0.12) : Color.raycastKeycapFill)
+                                    : (store.hotkeyRegistrationFailed ? Color(red: 0.90, green: 0.32, blue: 0.24).opacity(0.12) : Color.primary.opacity(0.065))
                             )
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        Capsule()
                             .strokeBorder(
                                 isRecording
-                                    ? Color.accentColor
-                                    : (store.hotkeyRegistrationFailed ? Color(red: 0.90, green: 0.32, blue: 0.24).opacity(0.75) : Color.raycastKeycapBorder),
-                                lineWidth: 0.8
+                                    ? Color.accentColor.opacity(0.75)
+                                    : (store.hotkeyRegistrationFailed ? Color(red: 0.90, green: 0.32, blue: 0.24).opacity(0.65) : Color.clear),
+                                lineWidth: 0.85
                             )
                     )
             }
@@ -3598,7 +4091,7 @@ struct HotkeyRecorderButton: View {
     }
 }
 
-// MARK: - 插入链接弹窗
+// MARK: - 插入链接原生 Liquid Glass 弹卡
 
 private struct LinkInsertSheet: View {
     @StateObject private var urlState: LocalState<String>
@@ -3612,25 +4105,65 @@ private struct LinkInsertSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.t("插入链接", "Insert Link"))
-                .font(.system(size: 14, weight: .semibold))
-            TextField("https://example.com", text: $urlState.value)
-                .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    submit()
+        LiquidGlassMenuCard(cornerRadius: 20) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 7) {
+                    Image(systemName: "link")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(L10n.t("插入链接", "Insert Link"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
                 }
-            HStack {
-                Spacer()
-                Button(L10n.t("取消", "Cancel"), action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button(L10n.t("确定", "Insert"), action: submit)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
+
+                AutoFocusSearchField(
+                    placeholder: "https://example.com",
+                    text: $urlState.value,
+                    onMoveUp: {},
+                    onMoveDown: {},
+                    onSubmit: submit,
+                    onCancel: onCancel
+                )
+                .frame(height: 22)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button(action: onCancel) {
+                        Text(L10n.t("取消", "Cancel"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.72))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: submit) {
+                        Text(L10n.t("确定", "Insert"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.accentColor))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(16)
+            .frame(width: 312)
         }
-        .padding(16)
-        .frame(width: 300)
     }
 
     private func submit() {
@@ -3645,19 +4178,112 @@ private struct LinkInsertSheet: View {
     }
 }
 
-// MARK: - 高透磨砂「软件自动更新」卡片（完整中文更新说明 + 一键下载安装）
+// MARK: - 重命名笔记原生 Liquid Glass 弹卡（同步更新 Obsidian 仓库双链）
+
+private struct RenameNoteSheet: View {
+    @StateObject private var titleState: LocalState<String>
+    let errorMessage: String?
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
+
+    init(initialTitle: String, errorMessage: String?, onConfirm: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+        _titleState = StateObject(wrappedValue: LocalState(initialTitle))
+        self.errorMessage = errorMessage
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+    }
+
+    var body: some View {
+        LiquidGlassMenuCard(cornerRadius: 20) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 7) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(L10n.t("重命名笔记", "Rename Note"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+
+                Text(L10n.t("将同步重命名本地 Markdown 文件，并自动更新 Obsidian 仓库中的双链引用。", "Renames the Markdown file and updates wikilinks across your Obsidian vault."))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.primary.opacity(0.56))
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                AutoFocusSearchField(
+                    placeholder: L10n.t("输入新文件名", "Enter new note name"),
+                    text: $titleState.value,
+                    onMoveUp: {},
+                    onMoveDown: {},
+                    onSubmit: { onConfirm(titleState.value) },
+                    onCancel: onCancel
+                )
+                .frame(height: 22)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+                )
+
+                if let errorMessage, !errorMessage.isEmpty {
+                    Text(errorMessage)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color(red: 0.88, green: 0.25, blue: 0.22))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button(action: onCancel) {
+                        Text(L10n.t("取消", "Cancel"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.primary.opacity(0.72))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onConfirm(titleState.value)
+                    } label: {
+                        Text(L10n.t("重命名", "Rename"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.accentColor))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(16)
+            .frame(width: 326)
+        }
+    }
+}
+
+// MARK: - 原生 Liquid Glass「软件自动更新」卡片（完整中文更新说明 + 一键下载安装）
 
 private struct UpdateOverlayPanel: View {
     @ObservedObject var updater: UpdateManager
     let onDismiss: () -> Void
 
     var body: some View {
-        FloatingGlassCard(cornerRadius: 22) {
+        LiquidGlassMenuCard(cornerRadius: 22) {
             VStack(alignment: .leading, spacing: 0) {
                 // 顶部标题栏
                 HStack(spacing: 10) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(Color.accentColor.opacity(0.14))
                             .frame(width: 30, height: 30)
                         Image(systemName: headerSymbol)
@@ -3688,7 +4314,7 @@ private struct UpdateOverlayPanel: View {
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.primary.opacity(0.06)))
+                            .background(Circle().fill(Color.primary.opacity(0.07)))
                     }
                     .buttonStyle(.plain)
                     .help(L10n.t("关闭", "Close"))
@@ -3697,13 +4323,19 @@ private struct UpdateOverlayPanel: View {
                 .padding(.top, 14)
                 .padding(.bottom, 12)
 
-                Divider().opacity(0.42)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 10)
 
                 contentBody
                     .padding(.horizontal, 16)
                     .padding(.vertical, 13)
 
-                Divider().opacity(0.42)
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 10)
 
                 // 底部自动检查开关 + 版本号
                 HStack {

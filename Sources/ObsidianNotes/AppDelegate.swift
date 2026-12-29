@@ -227,25 +227,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             initialNote: initialNote,
             alwaysOnTop: store.defaultAlwaysOnTop
         )
-        session.onOpenInNewWindow = { [weak self] note in
-            self?.openAuxiliaryWindow(for: note)
+        session.onOpenInNewWindow = { [weak self] note, anchor in
+            self?.openAuxiliaryWindow(for: note, anchor: anchor)
+        }
+        session.onNoteRenamed = { [weak self, weak session] oldURL, updatedNote in
+            self?.broadcastNoteRename(from: oldURL, to: updatedNote, excluding: session)
+        }
+        session.onVaultLinksUpdated = { [weak self] modifiedURLs in
+            self?.refreshWindowsForModifiedFiles(modifiedURLs)
         }
 
         primaryWindowController = NoteWindowController(session: session, isPrimary: true)
     }
 
-    private func openAuxiliaryWindow(for note: PinnedNote) {
-        // 如果该笔记已有独立窗口，直接激活它（按标准化路径判重，兼容文件夹内未固定笔记）
-        let targetPath = note.fileURL.standardizedFileURL.path
-        if let existing = auxiliaryWindows.first(where: { $0.session.currentNote?.fileURL.standardizedFileURL.path == targetPath }) {
+    private func openAuxiliaryWindow(for note: PinnedNote, anchor: NoteAnchor? = nil) {
+        // 如果该笔记已有独立窗口，直接激活它并定位到对应锚点
+        let targetPath = note.fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+        if let existing = auxiliaryWindows.first(where: {
+            $0.session.currentNote?.fileURL.standardizedFileURL.resolvingSymlinksInPath().path == targetPath
+        }) {
             existing.showAndFocus()
+            if let anchor {
+                existing.session.editorController.scrollToAnchor(anchor)
+            }
             return
         }
 
         let store = PinnedNotesStore.shared
-        let session = NoteWindowSession(initialNote: note, alwaysOnTop: store.defaultAlwaysOnTop)
-        session.onOpenInNewWindow = { [weak self] targetNote in
-            self?.openAuxiliaryWindow(for: targetNote)
+        let session = NoteWindowSession(
+            initialNote: note,
+            alwaysOnTop: store.defaultAlwaysOnTop,
+            initialAnchor: anchor
+        )
+        session.onOpenInNewWindow = { [weak self] targetNote, targetAnchor in
+            self?.openAuxiliaryWindow(for: targetNote, anchor: targetAnchor)
+        }
+        session.onNoteRenamed = { [weak self, weak session] oldURL, updatedNote in
+            self?.broadcastNoteRename(from: oldURL, to: updatedNote, excluding: session)
+        }
+        session.onVaultLinksUpdated = { [weak self] modifiedURLs in
+            self?.refreshWindowsForModifiedFiles(modifiedURLs)
         }
 
         var frame: NSRect?
@@ -395,6 +416,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         PinnedNotesStore.shared.language = lang
+    }
+
+    private func broadcastNoteRename(from oldURL: URL, to updatedNote: PinnedNote, excluding source: NoteWindowSession?) {
+        let allControllers = [primaryWindowController].compactMap { $0 } + auxiliaryWindows
+        for ctrl in allControllers where ctrl.session !== source {
+            ctrl.session.applyExternalRename(from: oldURL, to: updatedNote)
+        }
+    }
+
+    private func refreshWindowsForModifiedFiles(_ modifiedURLs: [URL]) {
+        let modifiedSet = Set(modifiedURLs.map { $0.standardizedFileURL.path })
+        let allControllers = [primaryWindowController].compactMap { $0 } + auxiliaryWindows
+        for ctrl in allControllers {
+            if let currentPath = ctrl.session.currentNote?.fileURL.standardizedFileURL.path,
+               modifiedSet.contains(currentPath) {
+                ctrl.session.syncManager.refreshIfChangedOnDisk()
+            }
+        }
     }
 
     private func toggleWindows() {

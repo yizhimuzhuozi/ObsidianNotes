@@ -15,6 +15,7 @@ struct CalendarTaskItem: Identifiable, Hashable {
     let completedDate: String?
     let sourceURL: URL
     let sourceTitle: String
+    let taskOrdinal: Int?
 }
 
 struct CalendarNoteItem: Identifiable, Hashable {
@@ -89,8 +90,8 @@ final class CalendarStatsEngine {
         let fileDateRegex = try? NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2})"#)
         let compactFileDateRegex = try? NSRegularExpression(pattern: #"^(\d{4})(\d{2})(\d{2})"#)
 
-        // 记录当前磁盘上每个任务文本的真实完成态，方便回填本机新增日志里的完成状态
-        var liveCompletionStatus: [String: (isDone: Bool, doneDate: String?)] = [:]
+        // 记录当前磁盘上每个任务文本的真实完成态与文件内任务序号，方便回填本机新增日志并精准跳转
+        var liveCompletionStatus: [String: (isDone: Bool, doneDate: String?, ordinal: Int)] = [:]
         // 记录已通过磁盘显式日期（➕ YYYY-MM-DD 或日期命名文件）归入新增的任务，避免本机日志跨天重复统计
         var addedFromDiskKeys: Set<String> = []
 
@@ -146,12 +147,16 @@ final class CalendarStatsEngine {
             }
 
             let lines = raw.components(separatedBy: .newlines)
+            var taskOrdinalInFile = 0
             for line in lines {
                 let nsLine = line as NSString
                 guard let tm = taskRegex?.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)),
                       tm.numberOfRanges >= 3 else {
                     continue
                 }
+
+                let currentOrdinal = taskOrdinalInFile
+                taskOrdinalInFile += 1
 
                 let checkFlag = nsLine.substring(with: tm.range(at: 1)).lowercased()
                 let isDone = (checkFlag == "x")
@@ -168,7 +173,7 @@ final class CalendarStatsEngine {
                     doneDateStr = nsBody.substring(with: dm.range(at: 1))
                 }
 
-                liveCompletionStatus["\(fileURL.path)|\(cleanText)"] = (isDone, doneDateStr)
+                liveCompletionStatus["\(fileURL.path)|\(cleanText)"] = (isDone, doneDateStr, currentOrdinal)
 
                 // 1. 当天完成（✅ YYYY-MM-DD）
                 if let doneDateStr {
@@ -178,7 +183,8 @@ final class CalendarStatsEngine {
                         isCompleted: true,
                         completedDate: doneDateStr,
                         sourceURL: fileURL,
-                        sourceTitle: title
+                        sourceTitle: title,
+                        taskOrdinal: currentOrdinal
                     )
                     result[doneDateStr, default: DayTaskSummary()].completed.append(item)
                 }
@@ -200,7 +206,8 @@ final class CalendarStatsEngine {
                         isCompleted: isDone,
                         completedDate: doneDateStr,
                         sourceURL: fileURL,
-                        sourceTitle: title
+                        sourceTitle: title,
+                        taskOrdinal: currentOrdinal
                     )
                     result[addedDateKey, default: DayTaskSummary()].added.append(item)
                 }
@@ -217,7 +224,8 @@ final class CalendarStatsEngine {
                         isCompleted: false,
                         completedDate: nil,
                         sourceURL: fileURL,
-                        sourceTitle: title
+                        sourceTitle: title,
+                        taskOrdinal: currentOrdinal
                     )
                     result[dueKey, default: DayTaskSummary()].due.append(item)
                 }
@@ -258,7 +266,8 @@ final class CalendarStatsEngine {
                     isCompleted: status.isDone,
                     completedDate: status.doneDate,
                     sourceURL: url,
-                    sourceTitle: url.deletingPathExtension().lastPathComponent
+                    sourceTitle: url.deletingPathExtension().lastPathComponent,
+                    taskOrdinal: status.ordinal
                 )
                 result[dateStr, default: DayTaskSummary()].added.append(item)
             }
@@ -422,6 +431,37 @@ final class LocalTaskActivityLog {
 
     func allAddedEntries() -> [String: [Entry]] {
         storage
+    }
+
+    func migrateFilePath(from oldURL: URL, to newURL: URL) {
+        let oldPath = oldURL.standardizedFileURL.path
+        let newPath = newURL.standardizedFileURL.path
+        guard oldPath != newPath else { return }
+        var changed = false
+        for (dateStr, entries) in storage {
+            var updated: [Entry] = []
+            var listChanged = false
+            for entry in entries {
+                if entry.filePath == oldPath {
+                    let moved = Entry(text: entry.text, filePath: newPath)
+                    if !updated.contains(moved) {
+                        updated.append(moved)
+                    }
+                    listChanged = true
+                } else {
+                    if !updated.contains(entry) {
+                        updated.append(entry)
+                    }
+                }
+            }
+            if listChanged {
+                storage[dateStr] = updated
+                changed = true
+            }
+        }
+        if changed {
+            persist()
+        }
     }
 
     private func persist() {

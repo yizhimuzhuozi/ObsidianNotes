@@ -80,6 +80,32 @@ export const EmojiSoftener = Extension.create({
     const decoKey = new PluginKey('emojiSoftener')
     const dateKey = new PluginKey('obsidianTaskDoneDate')
 
+    function findDoneDateRanges(doc) {
+      const ranges = []
+      doc.descendants((node, pos) => {
+        if (!node.isText || !node.text) return
+        const regex = /(\s*)✅\s*(\d{4}-\d{2}-\d{2})/g
+        let match
+        while ((match = regex.exec(node.text)) !== null) {
+          ranges.push({
+            from: pos + match.index,
+            to: pos + match.index + match[0].length,
+            dateStr: match[2],
+          })
+        }
+      })
+      return ranges
+    }
+
+    function createDoneDotWidget(dateStr) {
+      const dot = document.createElement('span')
+      dot.className = 'obsidian-done-dot'
+      dot.setAttribute('data-done-date', dateStr)
+      // 放入零宽不换行连接符（Word Joiner），彻底杜绝小绿点独自掉到下一行开头
+      dot.textContent = '\u2060'
+      return dot
+    }
+
     function buildDecorations(doc) {
       const decos = []
       doc.descendants((node, pos) => {
@@ -91,10 +117,17 @@ export const EmojiSoftener = Extension.create({
           const to = from + match[0].length
           const dateStr = match[2]
           if (dateStr) {
+            // 隐藏底层 ` ✅ YYYY-MM-DD` 文本，并在末尾挂载独立的非编辑小绿点 widget，
+            // 让 ProseMirror/WebKit 在小绿点后方正常插入分隔符并渲染完整高度的跳动输入指针
             decos.push(
               Decoration.inline(from, to, {
-                class: 'obsidian-done-dot',
-                'data-done-date': dateStr,
+                class: 'obsidian-done-source',
+              })
+            )
+            decos.push(
+              Decoration.widget(to, () => createDoneDotWidget(dateStr), {
+                side: -1,
+                key: `done-dot-${dateStr}`,
               })
             )
           } else {
@@ -125,6 +158,39 @@ export const EmojiSoftener = Extension.create({
           decorations(state) {
             return this.getState(state)
           },
+          handleKeyDown(view, event) {
+            if (event.metaKey || event.ctrlKey || event.altKey) return false
+            if (event.key !== 'Backspace' && event.key !== 'Delete') return false
+            const { selection, doc } = view.state
+            if (!selection.empty) return false
+
+            const pos = selection.from
+            const ranges = findDoneDateRanges(doc)
+            const hit =
+              event.key === 'Backspace'
+                ? ranges.find((r) => r.to === pos)
+                : ranges.find((r) => r.from === pos)
+            if (!hit) return false
+
+            event.preventDefault()
+            view.dispatch(view.state.tr.delete(hit.from, hit.to))
+            return true
+          },
+        },
+        appendTransaction(transactions, oldState, newState) {
+          const { selection, doc } = newState
+          if (!selection.empty) return null
+          const pos = selection.head
+          const ranges = findDoneDateRanges(doc)
+          const inside = ranges.find((r) => pos > r.from && pos < r.to)
+          if (!inside) return null
+
+          let mappedOldHead = oldState.selection.head
+          for (const t of transactions) {
+            mappedOldHead = t.mapping.map(mappedOldHead)
+          }
+          const targetPos = mappedOldHead >= inside.to ? inside.from : inside.to
+          return newState.tr.setSelection(TextSelection.create(doc, targetPos))
         },
       }),
       new Plugin({
@@ -854,7 +920,7 @@ export function createLinkMention({ onOpenLink, onRequestMeta, onHoverNode }) {
           }
         })
 
-        dom.addEventListener('mouseenter', () => {
+        dom.addEventListener('mouseenter', (e) => {
           if (typeof onHoverNode === 'function') {
             const pos = typeof getPos === 'function' ? getPos() : null
             onHoverNode({
@@ -863,6 +929,8 @@ export function createLinkMention({ onOpenLink, onRequestMeta, onHoverNode }) {
               title: currentNode.attrs.title,
               pos,
               element: dom,
+              pointerX: e.clientX,
+              pointerY: e.clientY,
             })
           }
         })
@@ -1063,7 +1131,7 @@ export function createLinkBookmark({ onOpenLink, onRequestMeta, onHoverNode }) {
           }
         })
 
-        card.addEventListener('mouseenter', () => {
+        card.addEventListener('mouseenter', (e) => {
           if (typeof onHoverNode === 'function') {
             const pos = typeof getPos === 'function' ? getPos() : null
             onHoverNode({
@@ -1072,6 +1140,8 @@ export function createLinkBookmark({ onOpenLink, onRequestMeta, onHoverNode }) {
               title: currentNode.attrs.title,
               pos,
               element: card,
+              pointerX: e.clientX,
+              pointerY: e.clientY,
             })
           }
         })
@@ -1321,14 +1391,9 @@ export function createWikiLink({ onOpenWikiLink, onHoverNode }) {
         dom.className = 'obsidian-wiki-link'
         dom.contentEditable = 'false'
 
-        const iconEl = document.createElement('span')
-        iconEl.className = 'obsidian-wiki-icon'
-        iconEl.innerHTML = WIKI_LINK_ICON_SVG
-
         const labelEl = document.createElement('span')
         labelEl.className = 'obsidian-wiki-label'
 
-        dom.appendChild(iconEl)
         dom.appendChild(labelEl)
 
         let currentNode = node
@@ -1344,15 +1409,15 @@ export function createWikiLink({ onOpenWikiLink, onHoverNode }) {
         syncRender()
 
         dom.addEventListener('click', (e) => {
-          if (e.button !== 0 || e.altKey) return
+          if (e.button !== 0) return
           e.preventDefault()
           e.stopPropagation()
           if (currentNode.attrs.target && typeof onOpenWikiLink === 'function') {
-            onOpenWikiLink(currentNode.attrs.target, currentNode.attrs.alias || '', false)
+            onOpenWikiLink(currentNode.attrs.target, currentNode.attrs.alias || '', false, Boolean(e.altKey))
           }
         })
 
-        dom.addEventListener('mouseenter', () => {
+        dom.addEventListener('mouseenter', (e) => {
           if (typeof onHoverNode === 'function') {
             const pos = typeof getPos === 'function' ? getPos() : null
             onHoverNode({
@@ -1361,6 +1426,8 @@ export function createWikiLink({ onOpenWikiLink, onHoverNode }) {
               alias: currentNode.attrs.alias || '',
               pos,
               element: dom,
+              pointerX: e.clientX,
+              pointerY: e.clientY,
             })
           }
         })
@@ -2159,8 +2226,8 @@ export const BlockDragHandle = Extension.create({
               clearHideTimer()
               return
             }
-            // 鼠标悬停在链接弹窗上时隐藏手柄，避免干扰
-            if (target instanceof Element && target.closest('.link-mode-popover')) {
+            // 鼠标悬停在链接弹窗或命令菜单上时隐藏手柄，避免干扰
+            if (target instanceof Element && target.closest('.link-mode-popover, .slash-command-menu, .wiki-mention-menu, .comment-popover')) {
               scheduleHideHandle(100)
               return
             }
@@ -2233,6 +2300,12 @@ export const COMMENT_ADD_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" 
   <path d="M8 5.1V8.9M6.1 7H9.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
 </svg>`
 
+export const WIKI_LINK_ACTION_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+  <path d="M6.4 9.6L9.6 6.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+  <path d="M8.8 10.6L7.3 12.1C6.14 13.26 4.26 13.26 3.1 12.1C1.94 10.94 1.94 9.06 3.1 7.9L4.6 6.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+  <path d="M7.2 5.4L8.7 3.9C9.86 2.74 11.74 2.74 12.9 3.9C14.06 5.06 14.06 6.94 12.9 8.1L11.4 9.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>`
+
 export const CommentMark = Mark.create({
   name: 'commentMark',
   inclusive: false,
@@ -2254,5 +2327,51 @@ export const CommentMark = Mark.create({
 
   renderHTML({ HTMLAttributes }) {
     return ['span', { class: 'notion-comment-mark', ...HTMLAttributes }, 0]
+  },
+})
+
+// MARK: - 9. `/` 与 `⌘/` 单行命令菜单键盘拦截插件（高优先级接管方向键 / 回车 / Tab / Esc）
+
+export function createSlashCommandKeyHandler(onKeyDown) {
+  return Extension.create({
+    name: 'slashCommandKeyHandler',
+    priority: 1000,
+
+    addProseMirrorPlugins() {
+      return [
+        new Plugin({
+          key: new PluginKey('slashCommandKeyHandler'),
+          props: {
+            handleKeyDown(view, event) {
+              if (event.isComposing || event.keyCode === 229) return false
+              return Boolean(onKeyDown(view, event))
+            },
+          },
+        }),
+      ]
+    },
+  })
+}
+
+// MARK: - 10. Obsidian 原生行尾 `^blockId` 隐藏无损属性插件（界面完全不可见，磁盘保留原生 ^blockId）
+
+export const ObsidianBlockId = Extension.create({
+  name: 'obsidianBlockId',
+
+  addGlobalAttributes() {
+    return [
+      {
+        types: ['paragraph', 'heading'],
+        attributes: {
+          blockId: {
+            default: '',
+            keepOnSplit: false,
+            parseHTML: (element) => element.getAttribute('data-block-id') || '',
+            renderHTML: (attributes) =>
+              attributes.blockId ? { 'data-block-id': attributes.blockId } : {},
+          },
+        },
+      },
+    ]
   },
 })

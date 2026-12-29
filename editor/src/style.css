@@ -267,12 +267,102 @@ body::-webkit-scrollbar,
   letter-spacing: -0.02em;
   color: var(--text-primary);
   user-select: text;
+  -webkit-user-select: text;
+  outline: none;
+  cursor: text;
+  caret-color: var(--accent);
+  border-radius: 6px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  min-height: 1.24em;
+  transition: background-color 140ms ease;
+  word-break: break-word;
+}
+
+#note-header-title:hover {
+  background: rgba(0, 0, 0, 0.032);
+}
+
+#note-header-title:focus {
+  background: rgba(0, 0, 0, 0.045);
+}
+
+#note-header-title:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-secondary);
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.note-header-error {
+  margin-top: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #d93025;
+  line-height: 1.35;
+}
+
+.note-header-error.hidden {
+  display: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  #note-header-title:hover {
+    background: rgba(255, 255, 255, 0.05);
+  }
+  #note-header-title:focus {
+    background: rgba(255, 255, 255, 0.075);
+  }
+  .note-header-error {
+    color: #ff6b63;
+  }
 }
 
 #editor-root {
+  position: relative;
   min-height: calc(100% - 20px);
   width: 100%;
   transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ProseMirror.has-custom-caret {
+  caret-color: transparent !important;
+}
+
+@keyframes customCaretBlink {
+  0%, 45% {
+    opacity: 1;
+  }
+  55%, 94% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+#custom-editor-caret {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 2.2px;
+  height: 18px;
+  border-radius: 1.5px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 42;
+  display: none;
+  will-change: transform, opacity;
+}
+
+#custom-editor-caret.is-visible {
+  display: block;
+  animation: customCaretBlink 1.06s ease-in-out infinite;
+}
+
+#custom-editor-caret.is-visible.is-solid {
+  animation: none;
+  opacity: 1;
 }
 
 #editor-root.note-entering {
@@ -477,28 +567,40 @@ body::-webkit-scrollbar,
   opacity: 0.56;
 }
 
-/* 完成日期折为与日历同款极简小绿点，采用 0 宽悬挂排版彻底杜绝独自掉到下一行开头；
-   悬停浮现 Liquid Glass 日期胶囊（底层 .md 保留 ✅ YYYY-MM-DD） */
-.obsidian-done-dot {
-  position: relative;
-  display: inline-block;
-  width: 0;
-  height: calc(14px * var(--font-scale));
+/* 隐藏原始 ` ✅ YYYY-MM-DD` 字符（底层 .md 无损保留，视觉由紧随其后的 .obsidian-done-dot widget 呈现；
+   保持 inline + nowrap 避免在隐藏空格处断开导致小绿点独自掉行） */
+.obsidian-done-source {
+  display: inline;
   margin: 0;
   padding: 0;
-  vertical-align: middle;
   color: transparent;
   font-size: 0;
   line-height: 0;
-  overflow: visible;
-  cursor: default;
+  letter-spacing: 0;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
-/* 悬挂在行尾字右侧 6px 处的小绿点（带隐形外扩悬停热区，鼠标轻移稳定触发不闪烁） */
+/* 完成日期折为与日历同款极简小绿点（独立非编辑行内 widget + Word Joiner 防孤立换行，
+   并保证小绿点后方正常显示完整高度的跳动输入指针）；
+   悬停由原生 SwiftUI Liquid Glass 胶囊浮层承载日期展示（底层 .md 保留 ✅ YYYY-MM-DD） */
+.obsidian-done-dot {
+  position: relative;
+  display: inline;
+  padding-left: calc(15px * var(--font-scale));
+  margin: 0;
+  white-space: nowrap;
+  overflow: visible;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* 位于行尾字右侧 6px 处的小绿点（带隐形外扩悬停热区，鼠标轻移稳定触发不闪烁） */
 .obsidian-done-dot::before {
   content: "";
   position: absolute;
-  left: calc(1px * var(--font-scale));
+  left: calc(6px * var(--font-scale) - 5px);
   top: 50%;
   width: calc(6px * var(--font-scale));
   height: calc(6px * var(--font-scale));
@@ -509,7 +611,7 @@ body::-webkit-scrollbar,
   background: #30b467;
   background-clip: content-box;
   opacity: 0.88;
-  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, filter 180ms ease;
+  transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 160ms ease, filter 180ms ease;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -525,58 +627,13 @@ body::-webkit-scrollbar,
 
 .obsidian-done-dot:hover::before {
   opacity: 1;
-  transform: translateY(-50%) scale(1.24);
-  filter: drop-shadow(0 0 3px rgba(48, 180, 103, 0.45));
-}
-
-.obsidian-done-dot::after {
-  content: attr(data-done-date);
-  position: absolute;
-  left: calc(9px * var(--font-scale));
-  bottom: calc(100% + 6px);
-  transform: translateX(-50%) translateY(4px) scale(0.94);
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(246, 247, 250, 0.93) 100%);
-  backdrop-filter: blur(28px) saturate(195%);
-  -webkit-backdrop-filter: blur(28px) saturate(195%);
-  border: 0.75px solid rgba(0, 0, 0, 0.09);
-  color: rgba(20, 20, 24, 0.90);
-  font-family: "AlloMatched", "PingFang SC", -apple-system, sans-serif;
-  font-size: 11.5px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  line-height: 1.35;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  box-shadow:
-    0 10px 26px rgba(0, 0, 0, 0.10),
-    0 1.5px 4px rgba(0, 0, 0, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.98),
-    inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
-  transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  z-index: 60;
-}
-
-.obsidian-done-dot:hover::after {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0) scale(1);
+  transform: translateY(-50%) scale(1.28);
+  filter: drop-shadow(0 0 4px rgba(48, 180, 103, 0.50));
 }
 
 @media (prefers-color-scheme: dark) {
   .obsidian-done-dot:hover::before {
-    filter: drop-shadow(0 0 3px rgba(62, 209, 122, 0.50));
-  }
-  .obsidian-done-dot::after {
-    background: linear-gradient(180deg, rgba(52, 52, 58, 0.95) 0%, rgba(36, 36, 42, 0.92) 100%);
-    border-color: rgba(255, 255, 255, 0.18);
-    color: rgba(245, 245, 247, 0.95);
-    box-shadow:
-      0 12px 28px rgba(0, 0, 0, 0.42),
-      0 1.5px 4px rgba(0, 0, 0, 0.22),
-      inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
-      inset 0 -0.75px 0 rgba(0, 0, 0, 0.18);
+    filter: drop-shadow(0 0 4px rgba(62, 209, 122, 0.55));
   }
 }
 
@@ -779,10 +836,17 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
 .raycast-codeblock {
   position: relative;
   margin: 10px 0 14px 0;
-  border-radius: 11px;
-  background: var(--code-bg);
-  border: 0.75px solid var(--code-border);
+  border-radius: 13px;
+  background: rgba(0, 0, 0, 0.04);
+  border: 0.5px solid rgba(0, 0, 0, 0.06);
   overflow: hidden;
+}
+
+@media (prefers-color-scheme: dark) {
+  .raycast-codeblock {
+    background: rgba(255, 255, 255, 0.065);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
 }
 
 .raycast-codeblock-toolbar {
@@ -807,8 +871,8 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 2px 6px;
-  border-radius: 6px;
+  padding: 2.5px 8px;
+  border-radius: 999px;
   color: var(--text-secondary);
   transition: background-color 120ms ease, color 120ms ease;
 }
@@ -847,7 +911,7 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   height: 24px;
   padding: 0;
   border: none;
-  border-radius: 6px;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -1034,15 +1098,37 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   opacity: 0.82;
 }
 
+.ProseMirror a.is-popover-target {
+  background: rgba(15, 109, 240, 0.10);
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px rgba(15, 109, 240, 0.08);
+}
+
+.notion-link-mention.is-popover-target,
+.obsidian-wiki-link.is-popover-target {
+  background: rgba(0, 0, 0, 0.065);
+}
+
+@media (prefers-color-scheme: dark) {
+  .ProseMirror a.is-popover-target {
+    background: rgba(59, 147, 255, 0.18);
+    box-shadow: 0 0 0 2px rgba(59, 147, 255, 0.14);
+  }
+  .notion-link-mention.is-popover-target,
+  .obsidian-wiki-link.is-popover-target {
+    background: rgba(255, 255, 255, 0.11);
+  }
+}
+
 /* =========================================================
  * Notion 风格：精简行内链接（提及 Mention）
  * - 限制紧凑宽度（最多约 185px 自动省略），在待办任务项中与复选框和前后文字严丝合缝同一行，绝不掉行错位
  * ========================================================= */
 .notion-link-mention {
   display: inline;
-  padding: 1px 4px 1px 3px;
+  padding: 1.5px 5px 1.5px 4px;
   margin: 0 2px 0 0;
-  border-radius: 5px;
+  border-radius: 7px;
   cursor: pointer;
   line-height: 1.48;
   white-space: nowrap;
@@ -1120,34 +1206,42 @@ ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon {
   display: flex;
   align-items: stretch;
   margin: 10px 0;
-  border-radius: 10px;
+  border-radius: 14px;
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(0, 0, 0, 0.09);
+  background: rgba(255, 255, 255, 0.52);
+  border: 0.75px solid rgba(0, 0, 0, 0.075);
+  box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.72);
   cursor: pointer;
   min-height: 104px;
-  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .notion-bookmark-card:hover {
-  background: rgba(255, 255, 255, 0.90);
-  border-color: rgba(0, 0, 0, 0.14);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(0, 0, 0, 0.11);
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.065),
+    inset 0 0.75px 0 rgba(255, 255, 255, 0.85);
+  transform: translateY(-1px);
 }
 
 .notion-bookmark-card.is-selected {
-  border-color: rgba(15, 109, 240, 0.55);
-  box-shadow: 0 0 0 2px rgba(15, 109, 240, 0.16);
+  border-color: rgba(15, 109, 240, 0.50);
+  box-shadow: 0 0 0 2px rgba(15, 109, 240, 0.14);
 }
 
 @media (prefers-color-scheme: dark) {
   .notion-bookmark-card {
-    background: rgba(255, 255, 255, 0.065);
-    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.10);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.12);
   }
   .notion-bookmark-card:hover {
-    background: rgba(255, 255, 255, 0.095);
-    border-color: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.105);
+    border-color: rgba(255, 255, 255, 0.16);
+    box-shadow:
+      0 8px 22px rgba(0, 0, 0, 0.28),
+      inset 0 0.75px 0 rgba(255, 255, 255, 0.18);
   }
 }
 
@@ -1445,87 +1539,56 @@ ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon {
 }
 
 /* =========================================================
- * Obsidian 原生双链（WikiLink `[[目标]]`）：与行内提及统一的高级克制风格
- * - 默认无彩色底块、不跳色；小文档微标 + 柔和细下划线，悬停轻浮中性灰底并微亮系统蓝
+ * Obsidian 原生双链（[[目标]] / [[目标|别名]] / [[目标#标题]]）：
+ * - 去掉冗余图标，采用克制优雅的 Obsidian 靛紫微胶囊标签，与普通蓝字网址天然区分
  * ========================================================= */
 .obsidian-wiki-link {
   display: inline;
-  padding: 1px 4px 1px 3px;
+  padding: 1.5px 6px;
   margin: 0 1px;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-primary);
+  border-radius: 7px;
+  background: rgba(92, 72, 214, 0.08);
+  color: #5542c8;
   cursor: pointer;
   line-height: 1.48;
   transition: background-color 140ms ease, box-shadow 140ms ease, color 140ms ease, opacity 140ms ease;
 }
 
 .obsidian-wiki-link:hover {
-  background: rgba(0, 0, 0, 0.055);
+  background: rgba(92, 72, 214, 0.155);
+  color: #4632b8;
 }
 
 .obsidian-wiki-link.is-selected {
-  box-shadow: 0 0 0 1.5px rgba(15, 109, 240, 0.45);
-  background: rgba(15, 109, 240, 0.06);
-}
-
-@media (prefers-color-scheme: dark) {
-  .obsidian-wiki-link:hover {
-    background: rgba(255, 255, 255, 0.09);
-  }
-  .obsidian-wiki-link.is-selected {
-    box-shadow: 0 0 0 1.5px rgba(59, 147, 255, 0.50);
-    background: rgba(59, 147, 255, 0.12);
-  }
-}
-
-.obsidian-wiki-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 13px;
-  height: 13px;
-  margin-right: 3px;
-  vertical-align: -2px;
-  color: var(--text-secondary);
-  opacity: 0.72;
-  transition: color 140ms ease, opacity 140ms ease;
-}
-
-.obsidian-wiki-link:hover .obsidian-wiki-icon {
-  color: var(--accent);
-  opacity: 0.92;
+  box-shadow: 0 0 0 1.5px rgba(92, 72, 214, 0.45);
+  background: rgba(92, 72, 214, 0.14);
 }
 
 .obsidian-wiki-label {
-  font-weight: 550;
+  font-weight: 500;
   color: inherit;
-  text-decoration: underline;
-  text-decoration-color: rgba(20, 20, 23, 0.26);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 2.5px;
-  transition: text-decoration-color 140ms ease, color 140ms ease;
-}
-
-.obsidian-wiki-link:hover .obsidian-wiki-label {
-  text-decoration-color: rgba(15, 109, 240, 0.46);
+  text-decoration: none;
 }
 
 @media (prefers-color-scheme: dark) {
-  .obsidian-wiki-label {
-    text-decoration-color: rgba(245, 245, 247, 0.30);
+  .obsidian-wiki-link {
+    background: rgba(164, 148, 255, 0.14);
+    color: #b4a6ff;
   }
-  .obsidian-wiki-link:hover .obsidian-wiki-label {
-    text-decoration-color: rgba(59, 147, 255, 0.54);
+  .obsidian-wiki-link:hover {
+    background: rgba(164, 148, 255, 0.23);
+    color: #cabfff;
+  }
+  .obsidian-wiki-link.is-selected {
+    box-shadow: 0 0 0 1.5px rgba(164, 148, 255, 0.55);
+    background: rgba(164, 148, 255, 0.20);
   }
 }
 
 /* 已完成任务中的双链同步柔和变灰 */
 ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-link {
   color: var(--text-checked);
-}
-ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-icon {
-  opacity: 0.48;
+  background: rgba(128, 128, 136, 0.10);
 }
 
 /* =========================================================
@@ -1724,36 +1787,70 @@ body.is-dragging-block * {
   }
 }
 
-/* 仅在选中文字时浮现的 Liquid Glass「注释」悬浮胶囊按钮（对齐底部工具栏质感） */
+/* 仅在选中文字时浮现的 Liquid Glass 紧凑双图标胶囊（注释 + 双链） */
 .selection-comment-pill {
   position: fixed;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 12px 0 10px;
+  justify-content: center;
+  height: 28px;
+  padding: 0 3px;
+  gap: 1px;
   border-radius: 999px;
   border: 0.75px solid rgba(0, 0, 0, 0.09);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(247, 248, 250, 0.76) 100%);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.86) 0%, rgba(247, 248, 250, 0.78) 100%);
   backdrop-filter: blur(28px) saturate(195%);
   -webkit-backdrop-filter: blur(28px) saturate(195%);
   box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.10),
+    0 6px 18px rgba(0, 0, 0, 0.10),
     0 1.5px 4px rgba(0, 0, 0, 0.05),
     inset 0 1px 0 rgba(255, 255, 255, 0.96),
     inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
   color: rgba(20, 20, 24, 0.84);
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
   line-height: 1;
-  cursor: pointer;
   z-index: 94;
   opacity: 0;
-  transform: translateY(4px) scale(0.95);
-  transition: opacity 130ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease, color 120ms ease;
+  transform: translateY(4px) scale(0.92);
+  transition: opacity 130ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
   user-select: none;
   -webkit-user-select: none;
+}
+
+.selection-pill-btn {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, transform 100ms ease;
+}
+
+.selection-pill-btn:hover {
+  background: rgba(0, 0, 0, 0.065);
+  color: var(--text-primary);
+}
+
+.selection-pill-btn:active {
+  transform: scale(0.92);
+}
+
+.selection-pill-btn svg {
+  width: 13.5px;
+  height: 13.5px;
+  display: block;
+}
+
+.selection-pill-divider {
+  width: 1px;
+  height: 12px;
+  background: rgba(0, 0, 0, 0.09);
+  flex-shrink: 0;
 }
 
 .selection-comment-pill.hidden {
@@ -1786,10 +1883,12 @@ body.is-dragging-block * {
       inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
       inset 0 -0.75px 0 rgba(0, 0, 0, 0.18);
   }
-  .selection-comment-pill:hover {
-    background: linear-gradient(180deg, rgba(64, 64, 72, 0.86) 0%, rgba(44, 44, 50, 0.78) 100%);
-    border-color: rgba(255, 255, 255, 0.26);
+  .selection-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
     color: #ffffff;
+  }
+  .selection-pill-divider {
+    background: rgba(255, 255, 255, 0.14);
   }
 }
 
@@ -2010,5 +2109,530 @@ body.is-dragging-block * {
   }
   .comment-popover-text-btn.is-danger {
     color: #ff6b63;
+  }
+}
+
+/* MARK: - Notion 风格 `/` 与 `⌘/` 单行命令菜单（Liquid Glass 高透浮层） */
+.slash-command-menu {
+  position: fixed;
+  width: 248px;
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  padding: 6px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(247, 248, 250, 0.82) 100%);
+  backdrop-filter: blur(28px) saturate(195%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  border: 0.75px solid rgba(0, 0, 0, 0.10);
+  box-shadow:
+    0 16px 38px rgba(0, 0, 0, 0.13),
+    0 2px 6px rgba(0, 0, 0, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
+  z-index: 98;
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  transition: opacity 120ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.slash-command-menu.hidden {
+  display: none;
+}
+
+.slash-command-menu.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.slash-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 6px 8px;
+  margin-bottom: 4px;
+  border-bottom: 0.75px solid rgba(0, 0, 0, 0.07);
+}
+
+.slash-search-wrap.hidden {
+  display: none;
+}
+
+.slash-search-icon {
+  color: var(--text-secondary);
+  opacity: 0.65;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.slash-search-input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.slash-search-input::placeholder {
+  color: var(--text-secondary);
+  opacity: 0.65;
+}
+
+.slash-list {
+  overflow-y: auto;
+  max-height: 266px;
+  padding-right: 1px;
+  scrollbar-width: none;
+}
+
+.slash-list::-webkit-scrollbar {
+  display: none;
+}
+
+.slash-group-label {
+  padding: 6px 8px 3px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  opacity: 0.72;
+}
+
+.slash-group-label:first-child {
+  padding-top: 2px;
+}
+
+.slash-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 90ms ease;
+}
+
+.slash-item.is-active {
+  background: rgba(0, 0, 0, 0.07);
+}
+
+.slash-item.is-danger.is-active {
+  background: rgba(235, 64, 52, 0.11);
+  color: #d93025;
+}
+
+.slash-item-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.045);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: rgba(20, 20, 24, 0.80);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.slash-item.is-danger .slash-item-icon {
+  color: #d93025;
+  background: rgba(235, 64, 52, 0.08);
+}
+
+.slash-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-item-hint {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  opacity: 0.62;
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.slash-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+  opacity: 0.72;
+}
+
+@media (prefers-color-scheme: dark) {
+  .slash-command-menu {
+    background: linear-gradient(180deg, rgba(54, 54, 60, 0.86) 0%, rgba(34, 34, 40, 0.80) 100%);
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow:
+      0 18px 40px rgba(0, 0, 0, 0.48),
+      0 2px 6px rgba(0, 0, 0, 0.24),
+      inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
+      inset 0 -0.75px 0 rgba(0, 0, 0, 0.20);
+  }
+  .slash-search-wrap {
+    border-bottom-color: rgba(255, 255, 255, 0.10);
+  }
+  .slash-item.is-active {
+    background: rgba(255, 255, 255, 0.11);
+  }
+  .slash-item.is-danger.is-active {
+    background: rgba(255, 92, 82, 0.18);
+    color: #ff6b63;
+  }
+  .slash-item-icon {
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(245, 245, 247, 0.88);
+  }
+  .slash-item.is-danger .slash-item-icon {
+    color: #ff6b63;
+    background: rgba(255, 92, 82, 0.14);
+  }
+}
+
+.link-popover-icon-btn.is-danger:hover {
+  background: rgba(235, 64, 52, 0.12);
+  color: #d93025;
+}
+
+@media (prefers-color-scheme: dark) {
+  .link-popover-icon-btn.is-danger:hover {
+    background: rgba(255, 92, 82, 0.18);
+    color: #ff6b63;
+  }
+}
+
+/* MARK: - `@` 双链选择浮层（Liquid Glass + 极简柔和底部小引导） */
+.wiki-mention-menu {
+  position: fixed;
+  width: 276px;
+  max-height: 332px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  padding: 6px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.89) 0%, rgba(247, 248, 250, 0.83) 100%);
+  backdrop-filter: blur(28px) saturate(195%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  border: 0.75px solid rgba(0, 0, 0, 0.10);
+  box-shadow:
+    0 16px 38px rgba(0, 0, 0, 0.13),
+    0 2px 6px rgba(0, 0, 0, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -0.75px 0 rgba(0, 0, 0, 0.045);
+  z-index: 99;
+  opacity: 0;
+  transform: translateY(4px) scale(0.97);
+  transition: opacity 120ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.wiki-mention-menu.hidden {
+  display: none;
+}
+
+.wiki-mention-menu.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.wiki-mention-search-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 6px 8px;
+  margin-bottom: 4px;
+  border-bottom: 0.75px solid rgba(0, 0, 0, 0.07);
+}
+
+.wiki-mention-search-wrap.hidden {
+  display: none;
+}
+
+.wiki-mention-search-input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.wiki-mention-search-input::placeholder {
+  color: var(--text-secondary);
+  opacity: 0.62;
+}
+
+.wiki-mention-context {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 5px 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.wiki-mention-context.hidden {
+  display: none;
+}
+
+.wiki-mention-back-btn {
+  border: none;
+  background: rgba(0, 0, 0, 0.05);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.wiki-mention-back-btn:hover {
+  background: rgba(0, 0, 0, 0.09);
+  color: var(--text-primary);
+}
+
+.wiki-mention-context-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.wiki-mention-list {
+  overflow-y: auto;
+  max-height: 236px;
+  scrollbar-width: none;
+}
+
+.wiki-mention-list::-webkit-scrollbar {
+  display: none;
+}
+
+.wiki-mention-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 90ms ease;
+}
+
+.wiki-mention-item.is-active {
+  background: rgba(0, 0, 0, 0.07);
+}
+
+.wiki-mention-item-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.045);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.wiki-mention-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.wiki-mention-item-title {
+  font-size: 12.8px;
+  font-weight: 450;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wiki-mention-item-sub {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  opacity: 0.72;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wiki-mention-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+  opacity: 0.72;
+}
+
+/* 底部极简小引导：克制柔和、不抢主体视觉焦点 */
+.wiki-mention-guide {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  padding: 5px 8px 2px 8px;
+  border-top: 0.75px solid rgba(0, 0, 0, 0.06);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  opacity: 0.62;
+  line-height: 1.2;
+}
+
+.wiki-mention-guide-sep {
+  opacity: 0.5;
+}
+
+.wiki-mention-guide-btn {
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 10.5px;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, opacity 110ms ease;
+}
+
+.wiki-mention-guide-btn:hover {
+  background: rgba(0, 0, 0, 0.065);
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+/* 跳转定位到对应标题/行时的柔和蓝底脉冲高亮 */
+@keyframes anchorJumpPulse {
+  0% {
+    background-color: rgba(35, 131, 226, 0.24);
+    box-shadow: 0 0 0 4px rgba(35, 131, 226, 0.16);
+  }
+  55% {
+    background-color: rgba(35, 131, 226, 0.14);
+    box-shadow: 0 0 0 4px rgba(35, 131, 226, 0.09);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+.anchor-jump-highlight {
+  border-radius: 6px;
+  animation: anchorJumpPulse 1.65s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  .wiki-mention-menu {
+    background: linear-gradient(180deg, rgba(54, 54, 60, 0.87) 0%, rgba(34, 34, 40, 0.81) 100%);
+    border-color: rgba(255, 255, 255, 0.18);
+    box-shadow:
+      0 18px 40px rgba(0, 0, 0, 0.48),
+      0 2px 6px rgba(0, 0, 0, 0.24),
+      inset 0 0.75px 0 rgba(255, 255, 255, 0.24),
+      inset 0 -0.75px 0 rgba(0, 0, 0, 0.20);
+  }
+  .wiki-mention-search-wrap {
+    border-bottom-color: rgba(255, 255, 255, 0.10);
+  }
+  .wiki-mention-back-btn {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .wiki-mention-back-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+  }
+  .wiki-mention-item.is-active {
+    background: rgba(255, 255, 255, 0.11);
+  }
+  .wiki-mention-item-icon {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .wiki-mention-guide {
+    border-top-color: rgba(255, 255, 255, 0.09);
+  }
+  .wiki-mention-guide-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: #ffffff;
+  }
+}
+
+/* 日历跳转目标任务行的柔和淡蓝定位脉冲高亮 */
+@keyframes calendarJumpPulse {
+  0% {
+    background-color: rgba(15, 109, 240, 0.18);
+    box-shadow: 0 0 0 4px rgba(15, 109, 240, 0.14);
+  }
+  32% {
+    background-color: rgba(15, 109, 240, 0.13);
+    box-shadow: 0 0 0 4px rgba(15, 109, 240, 0.10);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+@keyframes calendarJumpPulseDark {
+  0% {
+    background-color: rgba(59, 147, 255, 0.28);
+    box-shadow: 0 0 0 4px rgba(59, 147, 255, 0.22);
+  }
+  32% {
+    background-color: rgba(59, 147, 255, 0.20);
+    box-shadow: 0 0 0 4px rgba(59, 147, 255, 0.15);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
+}
+
+.calendar-jump-highlight {
+  border-radius: 6px;
+  animation: calendarJumpPulse 1.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-color-scheme: dark) {
+  .calendar-jump-highlight {
+    animation-name: calendarJumpPulseDark;
   }
 }

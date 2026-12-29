@@ -296,6 +296,48 @@ function lineCommentsPlugin(md) {
   })
 }
 
+/**
+ * 解析 Obsidian 原生行尾块 ID（` ^abc123`）：
+ * - 从段落/标题末尾剥离并挂载到外层 `data-block-id` 属性上
+ * - 编辑器内 100% 彻底隐藏，写回 Markdown 时无损恢复到行尾，保证与 Obsidian 完全互通
+ */
+function blockIdPlugin(md) {
+  md.core.ruler.after('obsidian-line-comments', 'obsidian-block-id', (state) => {
+    const tokens = state.tokens
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok.type !== 'inline' || !Array.isArray(tok.children) || tok.children.length === 0) continue
+      const openTok = tokens[i - 1]
+      if (!openTok || (openTok.type !== 'paragraph_open' && openTok.type !== 'heading_open')) continue
+
+      const children = tok.children
+      let lastIdx = children.length - 1
+      while (lastIdx >= 0 && children[lastIdx].type === 'text' && children[lastIdx].content === '') {
+        lastIdx -= 1
+      }
+      if (lastIdx < 0) continue
+
+      const tail = children[lastIdx]
+      if (tail.type === 'text') {
+        const match = tail.content.match(/(^|\s+)\^([A-Za-z0-9-]{4,})\s*$/)
+        if (match) {
+          const blockId = match[2]
+          tail.content = tail.content.slice(0, tail.content.length - match[0].length)
+          openTok.attrSet('data-block-id', blockId)
+        }
+      } else if (tail.type === 'link_close' && lastIdx >= 1 && children[lastIdx - 1].type === 'text') {
+        // 兼容自愈旧版曾将 ^6位ID 误插到行尾超链接内部的情况（如 `[原文 ^213828](url)`）
+        const innerText = children[lastIdx - 1]
+        const match = innerText.content.match(/\s+\^([a-z0-9]{6})\s*$/)
+        if (match) {
+          innerText.content = innerText.content.slice(0, innerText.content.length - match[0].length)
+          openTok.attrSet('data-block-id', match[1])
+        }
+      }
+    }
+  })
+}
+
 const mdParser = new MarkdownIt({
   html: false,
   breaks: true,
@@ -305,6 +347,7 @@ const mdParser = new MarkdownIt({
   .use(richLinksPlugin)
   .use(wikiLinksPlugin)
   .use(lineCommentsPlugin)
+  .use(blockIdPlugin)
 
 // 自定义图片渲染：支持 Obsidian 宽度语法 `![alt|280](src)` -> `<img src="..." data-width="280px">`
 const defaultImageRenderer = mdParser.renderer.rules.image
@@ -456,14 +499,25 @@ function serializeTextNodeWithoutComment(child) {
   return text
 }
 
+function serializeTextBlockWithId(node) {
+  const text = serializeInline(node)
+  const bid = String(node.attrs?.blockId || '').trim()
+  if (!bid || !text.trim()) return text
+  // 若正文中已含相同 ^id，避免重复拼接
+  if (new RegExp(`(?:^|\\s)\\^${bid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i').test(text)) {
+    return text
+  }
+  return `${text} ^${bid}`
+}
+
 function serializeBlock(node, indent) {
   switch (node.type.name) {
     case 'heading': {
       const level = node.attrs.level || 1
-      return `${'#'.repeat(level)} ${serializeInline(node)}`
+      return `${'#'.repeat(level)} ${serializeTextBlockWithId(node)}`
     }
     case 'paragraph': {
-      return serializeInline(node)
+      return serializeTextBlockWithId(node)
     }
     case 'linkBookmark': {
       const url = node.attrs.url || ''
@@ -528,7 +582,7 @@ function serializeListItem(item, indent, marker) {
 
   item.forEach((child) => {
     if (child.type.name === 'paragraph') {
-      const text = serializeInline(child)
+      const text = serializeTextBlockWithId(child)
       if (firstLine) {
         parts.push(`${pad}${marker}${text}`)
         firstLine = false

@@ -1,5 +1,7 @@
 import './style.css'
-import { Editor } from '@tiptap/core'
+import { Editor, Extension } from '@tiptap/core'
+import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
+import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import StarterKit from '@tiptap/starter-kit'
 import TaskList from '@tiptap/extension-task-list'
 import TaskItem from '@tiptap/extension-task-item'
@@ -21,8 +23,12 @@ import {
   createLinkBookmark,
   createWikiLink,
   CommentMark,
+  createSlashCommandKeyHandler,
+  ObsidianBlockId,
   COMMENT_BUBBLE_SVG,
   COMMENT_ADD_SVG,
+  WIKI_LINK_ACTION_SVG,
+  formatWikiLinkDisplay,
   parseWikiLinkRaw,
   deliverLinkMeta,
   getCachedLinkMeta,
@@ -37,6 +43,38 @@ document.documentElement.lang = window.__obsidianLocale === 'zh' ? 'zh-CN' : 'en
 let isLoadingExternal = false
 let saveTimer = null
 let lastEmittedMarkdown = ''
+let isEditingHeaderTitle = false
+let headerTitleComposing = false
+
+const slashMenuState = {
+  open: false,
+  mode: 'slash', // 'slash' | 'shortcut'
+  query: '',
+  selectedIndex: 0,
+  slashRange: null, // { from, to } 仅 slash 模式有效
+  savedSelection: null, // { from, to } 仅 shortcut 模式有效
+  dismissedSlashPos: null,
+  filteredItems: [],
+}
+
+const wikiMentionState = {
+  open: false,
+  mode: 'mention', // 'mention' | 'selection'
+  stage: 'note',   // 'note' | 'heading' | 'block'
+  mentionRange: null, // { from, to }
+  selectionRange: null, // { from, to, alias }
+  anchorRect: null, // 记住触发位置，异步数据到达撑高菜单时自动重定位防遮挡
+  noteQuery: '',
+  targetQuery: '',
+  selectedNote: null, // { path, title, linkTarget, isCurrent }
+  restoreNotePath: null, // 按 ← 返回笔记列表时自动恢复之前高亮的那篇笔记
+  items: [],
+  lastNotesCache: [],
+  selectedIndex: 0,
+  dismissedAtPos: null,
+  reqId: 0,
+  pendingBlockInsert: null,
+}
 
 function postToSwift(payload) {
   try {
@@ -87,8 +125,14 @@ const LinkBookmark = createLinkBookmark({
 })
 
 const WikiLink = createWikiLink({
-  onOpenWikiLink: (target, alias, forceObsidian) =>
-    postToSwift({ type: 'openWikiLink', target, alias, forceObsidian: Boolean(forceObsidian) }),
+  onOpenWikiLink: (target, alias, forceObsidian, openInNewWindow) =>
+    postToSwift({
+      type: 'openWikiLink',
+      target,
+      alias,
+      forceObsidian: Boolean(forceObsidian),
+      openInNewWindow: Boolean(openInNewWindow),
+    }),
   onHoverNode: (info) => scheduleShowLinkPopover(info, false),
 })
 
@@ -185,9 +229,49 @@ function isStandaloneUrl(text) {
   return /^https?:\/\/[^\s<>"{}|\\^`[\]]+$/i.test(trimmed)
 }
 
+const SlashCommandKeyHandler = createSlashCommandKeyHandler((_view, event) => {
+  if (handleWikiMentionEditorKeyDown(event)) return true
+  return handleSlashMenuEditorKeyDown(event)
+})
+
+const calendarJumpHighlightKey = new PluginKey('calendarJumpHighlight')
+
+const CalendarJumpHighlight = Extension.create({
+  name: 'calendarJumpHighlight',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: calendarJumpHighlightKey,
+        state: {
+          init() {
+            return DecorationSet.empty
+          },
+          apply(tr, old) {
+            const meta = tr.getMeta(calendarJumpHighlightKey)
+            if (meta === null) return DecorationSet.empty
+            if (meta && typeof meta.from === 'number' && typeof meta.to === 'number') {
+              return DecorationSet.create(tr.doc, [
+                Decoration.node(meta.from, meta.to, { class: 'calendar-jump-highlight' }),
+              ])
+            }
+            return tr.docChanged ? old.map(tr.mapping, tr.doc) : old
+          },
+        },
+        props: {
+          decorations(state) {
+            return this.getState(state)
+          },
+        },
+      }),
+    ]
+  },
+})
+
 const editor = new Editor({
   element: document.getElementById('editor-root'),
   extensions: [
+    SlashCommandKeyHandler,
+    CalendarJumpHighlight,
     StarterKit.configure({
       heading: false,
       codeBlock: false,
@@ -223,17 +307,24 @@ const editor = new Editor({
       placeholder: () => tEditor('开始输入笔记，或输入 - [ ] 创建待办任务…', 'Start typing, or enter - [ ] for a task…'),
     }),
     EmojiSoftener,
+    ObsidianBlockId,
     BlockDragHandle,
   ],
   content: '<p></p>',
   autofocus: false,
   onUpdate({ editor, transaction }) {
     if (isLoadingExternal || transaction?.getMeta('headingFoldOnly')) return
+    // 检测是否通过键盘 Backspace / 剪切删除了包含 #^blockId 的双链，自动清理无人引用的孤立 blockId
+    if (transaction?.docChanged && transaction.before) {
+      handleRemovedWikiLinksInTransaction(transaction.before, editor.state.doc)
+    }
     syncHeaderTitleFromDoc(editor.state.doc, false)
     postToSwift({ type: 'statsChanged', ...computeTextStats(editor) })
     if (!transaction?.getMeta('preserveScroll')) {
       ensureCaretVisible(editor)
     }
+    updateSlashMenuFromEditor()
+    updateWikiMentionFromEditor()
     requestAnimationFrame(updateScrollEdgeFades)
     const md = docToMarkdown(editor.state.doc)
     if (md === lastEmittedMarkdown) return
@@ -250,6 +341,12 @@ const editor = new Editor({
       ensureCaretVisible(editor)
     }
     scheduleUpdateSelectionCommentPill()
+    if (slashMenuState.open && slashMenuState.mode === 'slash') {
+      updateSlashMenuFromEditor()
+    }
+    if (wikiMentionState.open && wikiMentionState.mode === 'mention') {
+      updateWikiMentionFromEditor()
+    }
     requestAnimationFrame(updateScrollEdgeFades)
   },
   onTransaction({ editor }) {
@@ -335,9 +432,23 @@ linkPopoverEl.className = 'link-mode-popover hidden'
 document.body.appendChild(linkPopoverEl)
 
 let activePopoverCtx = null
+let activePopoverTargetEl = null
 let popoverHideTimer = null
 let popoverHoverOpenTimer = null
 let popoverAutoDismissTimer = null
+let isNativeLinkPopoverHovered = false
+let linkPopoverSessionToken = 0
+let activeLinkRenameKind = 'link'
+
+function serializeAnchorRect(rect) {
+  if (!rect) return { left: 0, right: 0, top: 0, bottom: 0 }
+  return {
+    left: Number(rect.left) || 0,
+    right: Number(rect.right) || 0,
+    top: Number(rect.top) || 0,
+    bottom: Number(rect.bottom) || 0,
+  }
+}
 
 function clearPopoverTimers() {
   clearTimeout(popoverHideTimer)
@@ -345,20 +456,33 @@ function clearPopoverTimers() {
   clearTimeout(popoverAutoDismissTimer)
 }
 
+function setActivePopoverTargetEl(el) {
+  if (activePopoverTargetEl && activePopoverTargetEl !== el) {
+    activePopoverTargetEl.classList.remove('is-popover-target')
+  }
+  activePopoverTargetEl = el instanceof Element ? el : null
+  if (activePopoverTargetEl) {
+    activePopoverTargetEl.classList.add('is-popover-target')
+  }
+}
+
 function hideLinkPopover() {
   clearPopoverTimers()
   isRenamingInPopover = false
+  isNativeLinkPopoverHovered = false
   activePopoverCtx = null
+  setActivePopoverTargetEl(null)
   linkPopoverEl.classList.add('hidden')
   linkPopoverEl.classList.remove('visible')
+  postToSwift({ type: 'linkPopover', visible: false })
 }
 
 function scheduleHideLinkPopover(delay = 220) {
-  if (isRenamingInPopover) return
+  if (isRenamingInPopover || isNativeLinkPopoverHovered) return
   clearTimeout(popoverHoverOpenTimer)
   clearTimeout(popoverHideTimer)
   popoverHideTimer = setTimeout(() => {
-    if (!isRenamingInPopover) hideLinkPopover()
+    if (!isRenamingInPopover && !isNativeLinkPopoverHovered) hideLinkPopover()
   }, delay)
 }
 
@@ -406,7 +530,19 @@ function findLinkRangeInDoc(anchorEl, url) {
       }
     }
   } catch {}
-  return null
+  // 兜底：若 DOM 节点已更新导致 posAtDOM 未命中，则在文档中匹配同 href 链接段
+  let fallback = null
+  let foundRange = null
+  state.doc.descendants((node, pos) => {
+    if (foundRange) return false
+    if (!node.isText) return
+    const lm = node.marks?.find((m) => m.type.name === 'link' && m.attrs.href === url)
+    if (lm) {
+      foundRange = { from: pos, to: pos + node.nodeSize, text: node.text || '' }
+      return false
+    }
+  })
+  return foundRange || fallback
 }
 
 function convertLinkMode(ctx, targetMode) {
@@ -582,7 +718,8 @@ function renameLinkTarget(ctx, newTitle) {
 function renderRenameInputInPopover(ctx) {
   clearPopoverTimers()
   isRenamingInPopover = true
-  linkPopoverEl.innerHTML = ''
+  activeLinkRenameKind = 'link'
+  linkPopoverSessionToken += 1
 
   const cached = getCachedLinkMeta(ctx.url)
   const initialTitle =
@@ -590,55 +727,18 @@ function renderRenameInputInPopover(ctx) {
     cached?.title ||
     ctx.url
 
-  const input = document.createElement('input')
-  input.type = 'text'
-  input.className = 'link-popover-rename-input'
-  input.value = initialTitle
-  input.placeholder = tEditor('输入自定义显示名称…', 'Custom display name…')
-
-  const confirmBtn = document.createElement('button')
-  confirmBtn.type = 'button'
-  confirmBtn.className = 'link-popover-btn is-active'
-  confirmBtn.textContent = tEditor('确定', 'Save')
-
-  const doSave = () => {
-    isRenamingInPopover = false
-    renameLinkTarget(ctx, input.value)
-  }
-
-  input.addEventListener('keydown', (e) => {
-    e.stopPropagation()
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      doSave()
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      isRenamingInPopover = false
-      hideLinkPopover()
-    }
-  })
-
-  confirmBtn.addEventListener('mousedown', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-  })
-  confirmBtn.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    doSave()
-  })
-
-  linkPopoverEl.appendChild(input)
-  linkPopoverEl.appendChild(confirmBtn)
-
   const rect = ctx.rect || ctx.element?.getBoundingClientRect()
-  if (rect) {
-    positionLinkPopover(rect, false)
-  }
-
-  requestAnimationFrame(() => {
-    input.focus()
-    input.select()
+  if (!rect) return
+  postToSwift({
+    type: 'linkPopover',
+    visible: true,
+    kind: 'rename',
+    renameKind: 'link',
+    renameInitialValue: initialTitle,
+    renamePlaceholder: tEditor('输入自定义显示名称…', 'Custom display name…'),
+    anchor: serializeAnchorRect(rect),
+    preferBelow: false,
+    sessionToken: linkPopoverSessionToken,
   })
 }
 
@@ -672,58 +772,213 @@ function updateWikiLinkTarget(ctx, rawInput) {
 function renderWikiLinkEditInPopover(ctx) {
   clearPopoverTimers()
   isRenamingInPopover = true
-  linkPopoverEl.innerHTML = ''
+  activeLinkRenameKind = 'wikiTarget'
+  linkPopoverSessionToken += 1
 
   const rawValue = ctx.alias ? `${ctx.target}|${ctx.alias}` : (ctx.target || '')
-  const input = document.createElement('input')
-  input.type = 'text'
-  input.className = 'link-popover-rename-input'
-  input.value = rawValue
-  input.placeholder = tEditor('笔记名 或 笔记名|显示名', 'Note or Note|Alias')
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (!rect) return
+  postToSwift({
+    type: 'linkPopover',
+    visible: true,
+    kind: 'rename',
+    renameKind: 'wikiTarget',
+    renameInitialValue: rawValue,
+    renamePlaceholder: tEditor('笔记名 或 笔记名|显示名', 'Note or Note|Alias'),
+    anchor: serializeAnchorRect(rect),
+    preferBelow: false,
+    sessionToken: linkPopoverSessionToken,
+  })
+}
 
-  const confirmBtn = document.createElement('button')
-  confirmBtn.type = 'button'
-  confirmBtn.className = 'link-popover-btn is-active'
-  confirmBtn.textContent = tEditor('确定', 'Save')
+function extractBlockIdRefsFromDoc(doc) {
+  const refs = []
+  doc.descendants((node) => {
+    if (node.type.name !== 'wikiLink') return
+    const target = String(node.attrs?.target || '').trim()
+    const match = target.match(/^(.*?)#\^([A-Za-z0-9-]+)$/)
+    if (match) {
+      refs.push({
+        notePrefix: match[1].trim(),
+        blockId: match[2].trim(),
+      })
+    }
+  })
+  return refs
+}
 
-  const doSave = () => {
-    isRenamingInPopover = false
-    updateWikiLinkTarget(ctx, input.value)
-  }
+function cleanupLocalOrphanBlockId(blockId) {
+  const cleanId = String(blockId || '').trim()
+  if (!cleanId) return
+  const { state } = editor
+  const lowerId = cleanId.toLowerCase()
 
-  input.addEventListener('keydown', (e) => {
-    e.stopPropagation()
-    if (e.key === 'Enter') {
-      e.preventDefault()
-      doSave()
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      isRenamingInPopover = false
-      hideLinkPopover()
+  // 若当前文档内仍有其他双链引用此 blockId，保留它
+  const remainingRefs = extractBlockIdRefsFromDoc(state.doc)
+  const stillUsedLocally = remainingRefs.some((r) => {
+    if (r.blockId.toLowerCase() !== lowerId) return false
+    return !r.notePrefix || r.notePrefix.toLowerCase() === currentNoteTitle.toLowerCase()
+  })
+  if (stillUsedLocally) return
+
+  let tr = state.tr
+  let changed = false
+  const tailRegex = new RegExp(`\\s*\\^${cleanId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i')
+
+  state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'paragraph' && node.type.name !== 'heading') return
+    if (node.attrs?.blockId && String(node.attrs.blockId).toLowerCase() === lowerId) {
+      tr = tr.setNodeMarkup(pos, undefined, { ...node.attrs, blockId: '' })
+      changed = true
+    }
+    // 兼容清理旧版可能残留在行尾文本（甚至被误插进链接末尾）的 ^blockId
+    const lastChild = node.lastChild
+    if (lastChild && lastChild.isText && lastChild.text && tailRegex.test(lastChild.text)) {
+      const m = lastChild.text.match(tailRegex)
+      if (m) {
+        const endPos = pos + 1 + node.content.size
+        const delFrom = tr.mapping.map(endPos - m[0].length)
+        const delTo = tr.mapping.map(endPos)
+        if (delTo > delFrom) {
+          tr = tr.delete(delFrom, delTo)
+          changed = true
+        }
+      }
     }
   })
 
-  confirmBtn.addEventListener('mousedown', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-  })
-  confirmBtn.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    doSave()
-  })
+  if (changed) {
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+  }
+}
 
-  linkPopoverEl.appendChild(input)
-  linkPopoverEl.appendChild(confirmBtn)
+function handleRemovedWikiLinksInTransaction(beforeDoc, afterDoc) {
+  const beforeRefs = extractBlockIdRefsFromDoc(beforeDoc)
+  if (beforeRefs.length === 0) return
+  const afterRefs = extractBlockIdRefsFromDoc(afterDoc)
 
-  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
-  if (rect) {
-    positionLinkPopover(rect, false)
+  const afterKeyCounts = new Map()
+  for (const r of afterRefs) {
+    const key = `${r.notePrefix.toLowerCase()}||${r.blockId.toLowerCase()}`
+    afterKeyCounts.set(key, (afterKeyCounts.get(key) || 0) + 1)
   }
 
-  requestAnimationFrame(() => {
-    input.focus()
-    input.select()
+  const seenRemoved = new Set()
+  for (const r of beforeRefs) {
+    const key = `${r.notePrefix.toLowerCase()}||${r.blockId.toLowerCase()}`
+    if ((afterKeyCounts.get(key) || 0) > 0 || seenRemoved.has(key)) continue
+    seenRemoved.add(key)
+
+    const isCurrentNote = !r.notePrefix || r.notePrefix.toLowerCase() === currentNoteTitle.toLowerCase()
+    if (isCurrentNote) {
+      queueMicrotask(() => cleanupLocalOrphanBlockId(r.blockId))
+    } else {
+      const latestMd = docToMarkdown(afterDoc)
+      postToSwift({
+        type: 'cleanupOrphanBlockId',
+        targetNote: r.notePrefix,
+        blockId: r.blockId,
+        markdown: latestMd,
+      })
+    }
+  }
+}
+
+function unlinkWikiLinkNode(ctx) {
+  if (!ctx) {
+    hideLinkPopover()
+    return
+  }
+  const { state, schema } = editor
+  const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+  if (pos !== null) {
+    const node = state.doc.nodeAt(pos)
+    if (node && node.type.name === 'wikiLink') {
+      const savedScrollY = getScrollTop()
+      const plainText = formatWikiLinkDisplay(node.attrs.target, node.attrs.alias) || node.attrs.target || ''
+      let tr = state.tr
+      if (plainText) {
+        tr = tr.replaceWith(pos, pos + node.nodeSize, schema.text(plainText))
+      } else {
+        tr = tr.delete(pos, pos + node.nodeSize)
+      }
+      tr.setMeta('preserveScroll', true)
+      editor.view.dispatch(tr)
+      if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+        setScrollTop(savedScrollY)
+      }
+    }
+  }
+  hideLinkPopover()
+}
+
+function deleteWikiLinkNode(ctx) {
+  if (!ctx) {
+    hideLinkPopover()
+    return
+  }
+  const { state } = editor
+  const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+  if (pos !== null) {
+    const node = state.doc.nodeAt(pos)
+    if (node && node.type.name === 'wikiLink') {
+      const savedScrollY = getScrollTop()
+      const tr = state.tr.delete(pos, pos + node.nodeSize)
+      tr.setMeta('preserveScroll', true)
+      editor.view.dispatch(tr)
+      if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+        setScrollTop(savedScrollY)
+      }
+    }
+  }
+  hideLinkPopover()
+}
+
+function updateWikiLinkAlias(ctx, newAlias) {
+  if (!ctx) {
+    hideLinkPopover()
+    return
+  }
+  const cleanedAlias = String(newAlias || '').trim()
+  const { state } = editor
+  const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+  if (pos !== null) {
+    const node = state.doc.nodeAt(pos)
+    if (node && node.type.name === 'wikiLink') {
+      const savedScrollY = getScrollTop()
+      const tr = state.tr.setNodeMarkup(pos, undefined, {
+        ...node.attrs,
+        alias: cleanedAlias,
+      })
+      tr.setMeta('preserveScroll', true)
+      editor.view.dispatch(tr)
+      if (Math.abs(getScrollTop() - savedScrollY) > 1) {
+        setScrollTop(savedScrollY)
+      }
+    }
+  }
+  hideLinkPopover()
+}
+
+function renderWikiLinkAliasEditInPopover(ctx) {
+  clearPopoverTimers()
+  isRenamingInPopover = true
+  activeLinkRenameKind = 'wikiAlias'
+  linkPopoverSessionToken += 1
+
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (!rect) return
+  postToSwift({
+    type: 'linkPopover',
+    visible: true,
+    kind: 'rename',
+    renameKind: 'wikiAlias',
+    renameInitialValue: ctx.alias || '',
+    renamePlaceholder: tEditor('自定义显示名（留空恢复默认）', 'Display name (blank for default)'),
+    anchor: serializeAnchorRect(rect),
+    preferBelow: false,
+    sessionToken: linkPopoverSessionToken,
   })
 }
 
@@ -744,7 +999,7 @@ function renderLinkPopover(ctx, isFromPaste) {
     openObsidianBtn.addEventListener('click', (e) => {
       e.preventDefault()
       e.stopPropagation()
-      postToSwift({ type: 'openWikiLink', target: ctx.target, alias: ctx.alias || '', forceObsidian: true })
+      postToSwift({ type: 'openWikiLink', target: ctx.target, alias: ctx.alias || '', forceObsidian: true, openInNewWindow: false })
       hideLinkPopover()
     })
     linkPopoverEl.appendChild(openObsidianBtn)
@@ -753,11 +1008,27 @@ function renderLinkPopover(ctx, isFromPaste) {
     divider.className = 'link-popover-divider'
     linkPopoverEl.appendChild(divider)
 
+    const renameAliasBtn = document.createElement('button')
+    renameAliasBtn.type = 'button'
+    renameAliasBtn.className = 'link-popover-icon-btn'
+    renameAliasBtn.title = tEditor('修改双链显示名', 'Rename display text')
+    renameAliasBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.4L13.6 4.6L5.4 12.8L2.5 13.5L3.2 10.6L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`
+    renameAliasBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    renameAliasBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      renderWikiLinkAliasEditInPopover(ctx)
+    })
+    linkPopoverEl.appendChild(renameAliasBtn)
+
     const editBtn = document.createElement('button')
     editBtn.type = 'button'
     editBtn.className = 'link-popover-icon-btn'
-    editBtn.title = tEditor('编辑双链', 'Edit WikiLink')
-    editBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.4L13.6 4.6L5.4 12.8L2.5 13.5L3.2 10.6L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`
+    editBtn.title = tEditor('编辑双链目标', 'Edit WikiLink target')
+    editBtn.innerHTML = WIKI_LINK_ACTION_SVG
     editBtn.addEventListener('mousedown', (e) => {
       e.preventDefault()
       e.stopPropagation()
@@ -786,6 +1057,38 @@ function renderLinkPopover(ctx, isFromPaste) {
       hideLinkPopover()
     })
     linkPopoverEl.appendChild(copyBtn)
+
+    const unlinkBtn = document.createElement('button')
+    unlinkBtn.type = 'button'
+    unlinkBtn.className = 'link-popover-icon-btn'
+    unlinkBtn.title = tEditor('取消双链（保留文字）', 'Unlink (keep text)')
+    unlinkBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8.8 10.6L7.3 12.1C6.14 13.26 4.26 13.26 3.1 12.1C1.94 10.94 1.94 9.06 3.1 7.9L4.6 6.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M7.2 5.4L8.7 3.9C9.86 2.74 11.74 2.74 12.9 3.9C14.06 5.06 14.06 6.94 12.9 8.1L11.4 9.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M2.8 2.8L13.2 13.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`
+    unlinkBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    unlinkBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      unlinkWikiLinkNode(ctx)
+    })
+    linkPopoverEl.appendChild(unlinkBtn)
+
+    const deleteBtn = document.createElement('button')
+    deleteBtn.type = 'button'
+    deleteBtn.className = 'link-popover-icon-btn is-danger'
+    deleteBtn.title = tEditor('删除双链', 'Delete WikiLink')
+    deleteBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.5H12.8M6.2 4.5V3.1C6.2 2.77 6.47 2.5 6.8 2.5H9.2C9.53 2.5 9.8 2.77 9.8 3.1V4.5M5 4.5L5.5 12.6C5.53 13.1 5.95 13.5 6.45 13.5H9.55C10.05 13.5 10.47 13.1 10.5 12.6L11 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    deleteBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    deleteBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      deleteWikiLinkNode(ctx)
+    })
+    linkPopoverEl.appendChild(deleteBtn)
     return
   }
 
@@ -859,26 +1162,71 @@ function renderLinkPopover(ctx, isFromPaste) {
   linkPopoverEl.appendChild(copyBtn)
 }
 
+function resolveLinkAnchor(ctx, isFromPaste) {
+  if (ctx.rect) {
+    return { rect: ctx.rect, preferBelow: Boolean(isFromPaste) }
+  }
+  const el = ctx.element
+  if (!el) return null
+
+  const rects = Array.from(el.getClientRects()).filter((r) => r.width > 0 && r.height > 0)
+  if (rects.length <= 1) {
+    const single = rects[0] || el.getBoundingClientRect()
+    return { rect: single, preferBelow: Boolean(isFromPaste) }
+  }
+
+  // 多行折行链接：精准取鼠标指针所在的那一段单行矩形，避免联合大框导致浮条压在上一行其他提及上
+  const hasPointer = typeof ctx.pointerX === 'number' && typeof ctx.pointerY === 'number'
+  let pickedIdx = 0
+  if (hasPointer) {
+    let bestDist = Infinity
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i]
+      if (
+        ctx.pointerX >= r.left - 2 &&
+        ctx.pointerX <= r.right + 2 &&
+        ctx.pointerY >= r.top - 2 &&
+        ctx.pointerY <= r.bottom + 2
+      ) {
+        pickedIdx = i
+        break
+      }
+      const dx = ctx.pointerX < r.left ? r.left - ctx.pointerX : ctx.pointerX > r.right ? ctx.pointerX - r.right : 0
+      const dy = ctx.pointerY < r.top ? r.top - ctx.pointerY : ctx.pointerY > r.bottom ? ctx.pointerY - r.bottom : 0
+      const dist = dx * dx + dy * dy
+      if (dist < bestDist) {
+        bestDist = dist
+        pickedIdx = i
+      }
+    }
+  }
+
+  // 若鼠标停在折行链接的第 2 行及之后，优先将浮条贴在下方，避免移向浮条时穿过上一行相邻的提及或链接
+  const preferBelow = Boolean(isFromPaste) || pickedIdx > 0
+  return { rect: rects[pickedIdx], preferBelow }
+}
+
 function positionLinkPopover(anchorRect, preferBelow) {
   linkPopoverEl.classList.remove('hidden')
   const popRect = linkPopoverEl.getBoundingClientRect()
   const vw = window.innerWidth
   const vh = window.innerHeight
   const margin = 12
+  const gap = 6
 
   let left = anchorRect.left + (anchorRect.right - anchorRect.left) / 2 - popRect.width / 2
   left = Math.max(margin, Math.min(vw - popRect.width - margin, left))
 
   let top
   if (preferBelow) {
-    top = anchorRect.bottom + 8
+    top = anchorRect.bottom + gap
     if (top + popRect.height > vh - 76) {
-      top = anchorRect.top - popRect.height - 8
+      top = anchorRect.top - popRect.height - gap
     }
   } else {
-    top = anchorRect.top - popRect.height - 8
+    top = anchorRect.top - popRect.height - gap
     if (top < 10) {
-      top = anchorRect.bottom + 8
+      top = anchorRect.bottom + gap
     }
   }
 
@@ -891,45 +1239,83 @@ function positionLinkPopover(anchorRect, preferBelow) {
 
 function showLinkPopoverImmediate(ctx, isFromPaste) {
   clearPopoverTimers()
+  isRenamingInPopover = false
   activePopoverCtx = ctx
-  renderLinkPopover(ctx, isFromPaste)
-  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
-  if (!rect) return
-  positionLinkPopover(rect, isFromPaste)
+  setActivePopoverTargetEl(ctx.element || null)
+  const resolved = resolveLinkAnchor(ctx, isFromPaste)
+  if (!resolved || !resolved.rect) return
+
+  linkPopoverSessionToken += 1
+  postToSwift({
+    type: 'linkPopover',
+    visible: true,
+    kind: ctx.mode === 'wikilink' ? 'wikilink' : 'external',
+    activeMode: ctx.mode || 'url',
+    isFromPaste: Boolean(isFromPaste),
+    anchor: serializeAnchorRect(resolved.rect),
+    preferBelow: Boolean(resolved.preferBelow),
+    sessionToken: linkPopoverSessionToken,
+  })
 
   if (isFromPaste) {
     popoverAutoDismissTimer = setTimeout(() => {
-      hideLinkPopover()
+      if (!isNativeLinkPopoverHovered && !isRenamingInPopover) {
+        hideLinkPopover()
+      }
     }, 6000)
   }
 }
 
 function scheduleShowLinkPopover(ctx, isFromPaste) {
   if (isRenamingInPopover) return
+  // 若鼠标已在原生浮条内操作当前选中的链接，绝不允许被下方或途径的其他链接抢占
+  if (isNativeLinkPopoverHovered) return
+
   clearTimeout(popoverHideTimer)
   clearTimeout(popoverHoverOpenTimer)
   if (activePopoverCtx && activePopoverCtx.element === ctx.element && activePopoverCtx.mode === ctx.mode) {
     return
   }
+
+  const isSwitchingOpenPopover = Boolean(activePopoverCtx)
+  const delay = isSwitchingOpenPopover ? 260 : 150
   popoverHoverOpenTimer = setTimeout(() => {
-    if (!isRenamingInPopover) showLinkPopoverImmediate(ctx, isFromPaste)
-  }, 150)
+    if (isRenamingInPopover) return
+    if (isNativeLinkPopoverHovered) return
+    if (ctx.element && (!ctx.element.isConnected || !ctx.element.matches(':hover'))) return
+    showLinkPopoverImmediate(ctx, isFromPaste)
+  }, delay)
 }
 
 linkPopoverEl.addEventListener('mouseenter', () => {
   clearTimeout(popoverHideTimer)
   clearTimeout(popoverAutoDismissTimer)
+  clearTimeout(popoverHoverOpenTimer)
 })
 linkPopoverEl.addEventListener('mouseleave', () => {
-  scheduleHideLinkPopover(200)
+  scheduleHideLinkPopover(220)
 })
 
-// MARK: - Notion 风格划词蓝色注释（仅选区浮现添加按钮 + 悬停/点击高亮词查看编辑）
+// MARK: - Notion 风格划词迷你双图标浮条（注释 + 划词建双链）
 
-const selectionCommentPillEl = document.createElement('button')
-selectionCommentPillEl.type = 'button'
+const selectionCommentPillEl = document.createElement('div')
 selectionCommentPillEl.id = 'selection-comment-pill'
 selectionCommentPillEl.className = 'selection-comment-pill hidden'
+
+const selectionCommentBtnEl = document.createElement('button')
+selectionCommentBtnEl.type = 'button'
+selectionCommentBtnEl.className = 'selection-pill-btn'
+
+const selectionPillDividerEl = document.createElement('span')
+selectionPillDividerEl.className = 'selection-pill-divider'
+
+const selectionWikiLinkBtnEl = document.createElement('button')
+selectionWikiLinkBtnEl.type = 'button'
+selectionWikiLinkBtnEl.className = 'selection-pill-btn'
+
+selectionCommentPillEl.appendChild(selectionCommentBtnEl)
+selectionCommentPillEl.appendChild(selectionPillDividerEl)
+selectionCommentPillEl.appendChild(selectionWikiLinkBtnEl)
 document.body.appendChild(selectionCommentPillEl)
 
 const commentPopoverEl = document.createElement('div')
@@ -939,22 +1325,34 @@ document.body.appendChild(commentPopoverEl)
 
 let activeCommentCtx = null
 let isEditingCommentPopover = false
+let isNativeCommentPopoverHovered = false
+let commentPopoverSessionToken = 0
 let commentHoverOpenTimer = null
 let commentHideTimer = null
 let selectionPillRAF = null
 let activeSelectionCommentRange = null
+let activeSelectionAnchorRect = null
 
 function syncSelectionCommentPillLabel() {
-  selectionCommentPillEl.innerHTML = `${COMMENT_ADD_SVG}<span>${tEditor('注释', 'Comment')}</span>`
-  selectionCommentPillEl.title = tEditor('为选中文字添加注释 (⌘⇧M)', 'Add comment to selection (⌘⇧M)')
+  selectionCommentBtnEl.innerHTML = COMMENT_ADD_SVG
+  const commentTip = tEditor('为选中文字添加注释 (⌘⇧M)', 'Add comment to selection (⌘⇧M)')
+  selectionCommentBtnEl.title = commentTip
+  selectionCommentBtnEl.setAttribute('aria-label', commentTip)
+
+  selectionWikiLinkBtnEl.innerHTML = WIKI_LINK_ACTION_SVG
+  const linkTip = tEditor('将选中文字设为笔记双链 (⌘L)', 'Link selection to a note or line (⌘L)')
+  selectionWikiLinkBtnEl.title = linkTip
+  selectionWikiLinkBtnEl.setAttribute('aria-label', linkTip)
 }
 syncSelectionCommentPillLabel()
 
 function hideSelectionCommentPill() {
   cancelAnimationFrame(selectionPillRAF)
   activeSelectionCommentRange = null
+  activeSelectionAnchorRect = null
   selectionCommentPillEl.classList.add('hidden')
   selectionCommentPillEl.classList.remove('visible')
+  postToSwift({ type: 'selectionPill', visible: false })
 }
 
 function updateSelectionCommentPillNow() {
@@ -987,19 +1385,11 @@ function updateSelectionCommentPillNow() {
   }
 
   activeSelectionCommentRange = { from: selection.from, to: selection.to }
-  selectionCommentPillEl.classList.remove('hidden')
-  const pillRect = selectionCommentPillEl.getBoundingClientRect()
-  const vw = window.innerWidth
-  const left = Math.max(12, Math.min(vw - pillRect.width - 12, rect.left + rect.width / 2 - pillRect.width / 2))
-  let top = rect.top - pillRect.height - 8
-  if (top < 54) {
-    top = rect.bottom + 8
-  }
-
-  selectionCommentPillEl.style.left = `${Math.round(left)}px`
-  selectionCommentPillEl.style.top = `${Math.round(top)}px`
-  requestAnimationFrame(() => {
-    selectionCommentPillEl.classList.add('visible')
+  activeSelectionAnchorRect = serializeAnchorRect(rect)
+  postToSwift({
+    type: 'selectionPill',
+    visible: true,
+    anchor: activeSelectionAnchorRect,
   })
 }
 
@@ -1013,7 +1403,7 @@ selectionCommentPillEl.addEventListener('mousedown', (e) => {
   e.stopPropagation()
 })
 
-selectionCommentPillEl.addEventListener('click', (e) => {
+selectionCommentBtnEl.addEventListener('click', (e) => {
   e.preventDefault()
   e.stopPropagation()
   if (!activeSelectionCommentRange) return
@@ -1030,6 +1420,35 @@ selectionCommentPillEl.addEventListener('click', (e) => {
   })
 })
 
+selectionWikiLinkBtnEl.addEventListener('click', (e) => {
+  e.preventDefault()
+  e.stopPropagation()
+  if (!activeSelectionCommentRange) return
+  const { from, to } = activeSelectionCommentRange
+  const selectedText = editor.state.doc.textBetween(from, to, ' ').trim()
+  if (!selectedText) return
+  // 使用划选文字本身的屏幕坐标作为锚点（而非已上偏的悬浮胶囊坐标），确保底部边缘自动向上翻转
+  let anchorRect = null
+  const domSel = window.getSelection()
+  if (domSel && domSel.rangeCount > 0 && !domSel.isCollapsed) {
+    const r = domSel.getRangeAt(0).getBoundingClientRect()
+    if (r && (r.width > 0 || r.height > 0)) {
+      anchorRect = { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+    }
+  }
+  if (!anchorRect) {
+    const r = selectionCommentPillEl.getBoundingClientRect()
+    anchorRect = { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+  }
+  hideSelectionCommentPill()
+  openWikiMentionForSelection({
+    from,
+    to,
+    alias: selectedText,
+    rect: anchorRect,
+  })
+})
+
 function clearCommentTimers() {
   clearTimeout(commentHoverOpenTimer)
   clearTimeout(commentHideTimer)
@@ -1038,17 +1457,19 @@ function clearCommentTimers() {
 function hideCommentPopover() {
   clearCommentTimers()
   isEditingCommentPopover = false
+  isNativeCommentPopoverHovered = false
   activeCommentCtx = null
   commentPopoverEl.classList.add('hidden')
   commentPopoverEl.classList.remove('visible')
+  postToSwift({ type: 'commentPopover', visible: false })
 }
 
 function scheduleHideCommentPopover(delay = 220) {
-  if (isEditingCommentPopover) return
+  if (isEditingCommentPopover || isNativeCommentPopoverHovered) return
   clearTimeout(commentHoverOpenTimer)
   clearTimeout(commentHideTimer)
   commentHideTimer = setTimeout(() => {
-    if (!isEditingCommentPopover) hideCommentPopover()
+    if (!isEditingCommentPopover && !isNativeCommentPopoverHovered) hideCommentPopover()
   }, delay)
 }
 
@@ -1181,167 +1602,41 @@ function deleteCommentAt(ctx) {
 
 function renderCommentViewCard(ctx) {
   isEditingCommentPopover = false
-  commentPopoverEl.innerHTML = ''
-
-  const header = document.createElement('div')
-  header.className = 'comment-popover-header'
-
-  const titleWrap = document.createElement('div')
-  titleWrap.className = 'comment-popover-title'
-  titleWrap.innerHTML = `${COMMENT_BUBBLE_SVG}<span>${tEditor('注释', 'Comment')}</span>`
-
-  const actions = document.createElement('div')
-  actions.className = 'comment-popover-actions'
-
-  const editBtn = document.createElement('button')
-  editBtn.type = 'button'
-  editBtn.className = 'comment-popover-icon-btn'
-  editBtn.title = tEditor('编辑注释', 'Edit comment')
-  editBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.4L13.6 4.6L5.4 12.8L2.5 13.5L3.2 10.6L11.4 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>`
-  editBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
-  editBtn.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    openCommentPopoverEditor({ ...ctx, isEdit: true })
+  commentPopoverSessionToken += 1
+  const rect = ctx.rect || ctx.element?.getBoundingClientRect()
+  if (!rect) return
+  postToSwift({
+    type: 'commentPopover',
+    visible: true,
+    isEditing: false,
+    isEditExisting: true,
+    comment: ctx.comment || '',
+    anchor: serializeAnchorRect(rect),
+    sessionToken: commentPopoverSessionToken,
   })
-
-  const deleteBtn = document.createElement('button')
-  deleteBtn.type = 'button'
-  deleteBtn.className = 'comment-popover-icon-btn is-danger'
-  deleteBtn.title = tEditor('删除注释', 'Delete comment')
-  deleteBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.5H12.8M6.2 4.5V3.1C6.2 2.77 6.47 2.5 6.8 2.5H9.2C9.53 2.5 9.8 2.77 9.8 3.1V4.5M5 4.5L5.5 12.6C5.53 13.1 5.95 13.5 6.45 13.5H9.55C10.05 13.5 10.47 13.1 10.5 12.6L11 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`
-  deleteBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
-  deleteBtn.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    deleteCommentAt(ctx)
-  })
-
-  actions.appendChild(editBtn)
-  actions.appendChild(deleteBtn)
-  header.appendChild(titleWrap)
-  header.appendChild(actions)
-
-  const body = document.createElement('div')
-  body.className = 'comment-popover-body'
-  body.textContent = ctx.comment || ''
-  body.title = tEditor('点击编辑', 'Click to edit')
-  body.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    openCommentPopoverEditor({ ...ctx, isEdit: true })
-  })
-
-  commentPopoverEl.appendChild(header)
-  commentPopoverEl.appendChild(body)
 }
 
 function renderCommentEditorCard(ctx) {
   clearCommentTimers()
   hideSelectionCommentPill()
   isEditingCommentPopover = true
-  commentPopoverEl.innerHTML = ''
-
-  const header = document.createElement('div')
-  header.className = 'comment-popover-header'
-
-  const titleWrap = document.createElement('div')
-  titleWrap.className = 'comment-popover-title'
-  titleWrap.innerHTML = `${COMMENT_BUBBLE_SVG}<span>${ctx.isEdit ? tEditor('编辑注释', 'Edit Comment') : tEditor('添加注释', 'Add Comment')}</span>`
-  header.appendChild(titleWrap)
-
-  const textarea = document.createElement('textarea')
-  textarea.className = 'comment-popover-textarea'
-  textarea.rows = 2
-  textarea.value = ctx.comment || ''
-  textarea.placeholder = tEditor('输入注释内容（写入 Obsidian ==文字==%% 注释 %%）…', 'Write a comment (saved as ==text==%% comment %%)…')
-
-  const autoResize = () => {
-    textarea.style.height = 'auto'
-    textarea.style.height = `${Math.min(140, Math.max(54, textarea.scrollHeight))}px`
-  }
-  textarea.addEventListener('input', autoResize)
-
-  const footer = document.createElement('div')
-  footer.className = 'comment-popover-footer'
-
-  if (ctx.isEdit) {
-    const deleteBtn = document.createElement('button')
-    deleteBtn.type = 'button'
-    deleteBtn.className = 'comment-popover-text-btn is-danger'
-    deleteBtn.textContent = tEditor('删除', 'Delete')
-    deleteBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
-    deleteBtn.addEventListener('click', (e) => {
-      e.preventDefault()
-      e.stopPropagation()
-      deleteCommentAt(ctx)
-    })
-    footer.appendChild(deleteBtn)
-  } else {
-    const hint = document.createElement('span')
-    hint.className = 'comment-popover-hint'
-    hint.textContent = tEditor('Enter 保存', 'Enter to save')
-    footer.appendChild(hint)
-  }
-
-  const rightBtns = document.createElement('div')
-  rightBtns.className = 'comment-popover-footer-right'
-
-  const cancelBtn = document.createElement('button')
-  cancelBtn.type = 'button'
-  cancelBtn.className = 'comment-popover-text-btn'
-  cancelBtn.textContent = tEditor('取消', 'Cancel')
-  cancelBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
-  cancelBtn.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    hideCommentPopover()
-  })
-
-  const saveBtn = document.createElement('button')
-  saveBtn.type = 'button'
-  saveBtn.className = 'comment-popover-primary-btn'
-  saveBtn.textContent = tEditor('保存', 'Save')
-  saveBtn.addEventListener('mousedown', (e) => { e.preventDefault(); e.stopPropagation() })
-  saveBtn.addEventListener('click', (e) => {
-    e.preventDefault()
-    e.stopPropagation()
-    saveCommentChange(ctx, textarea.value)
-  })
-
-  rightBtns.appendChild(cancelBtn)
-  rightBtns.appendChild(saveBtn)
-  footer.appendChild(rightBtns)
-
-  textarea.addEventListener('keydown', (e) => {
-    e.stopPropagation()
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      hideCommentPopover()
-    } else if (e.key === 'Enter' && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
-      e.preventDefault()
-      saveCommentChange(ctx, textarea.value)
-    }
-  })
-
-  commentPopoverEl.appendChild(header)
-  commentPopoverEl.appendChild(textarea)
-  commentPopoverEl.appendChild(footer)
-
+  commentPopoverSessionToken += 1
   const rect = ctx.rect || ctx.element?.getBoundingClientRect()
-  if (rect) {
-    positionCommentPopover(rect)
-  }
-
-  requestAnimationFrame(() => {
-    autoResize()
-    textarea.focus()
-    textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+  if (!rect) return
+  postToSwift({
+    type: 'commentPopover',
+    visible: true,
+    isEditing: true,
+    isEditExisting: Boolean(ctx.isEdit),
+    comment: ctx.comment || '',
+    anchor: serializeAnchorRect(rect),
+    sessionToken: commentPopoverSessionToken,
   })
 }
 
 function scheduleShowCommentPopover(ctx) {
   if (isEditingCommentPopover) return
+  if (isNativeCommentPopoverHovered) return
   hideLinkPopover()
   clearTimeout(commentHideTimer)
   clearTimeout(commentHoverOpenTimer)
@@ -1349,11 +1644,10 @@ function scheduleShowCommentPopover(ctx) {
     return
   }
   commentHoverOpenTimer = setTimeout(() => {
-    if (isEditingCommentPopover) return
+    if (isEditingCommentPopover || isNativeCommentPopoverHovered) return
+    if (ctx.element && (!ctx.element.isConnected || !ctx.element.matches(':hover'))) return
     activeCommentCtx = ctx
     renderCommentViewCard(ctx)
-    const rect = ctx.rect || ctx.element?.getBoundingClientRect()
-    if (rect) positionCommentPopover(rect)
   }, 130)
 }
 
@@ -1431,6 +1725,8 @@ editorRootEl?.addEventListener('mouseover', (e) => {
           url: href,
           title: anchor.textContent || '',
           element: anchor,
+          pointerX: e.clientX,
+          pointerY: e.clientY,
         },
         false
       )
@@ -1466,19 +1762,102 @@ editorRootEl?.addEventListener('mouseout', (e) => {
   const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card, .obsidian-wiki-link')
   if (!interactive) return
   const related = e.relatedTarget
-  if (related instanceof Element && (interactive.contains(related) || linkPopoverEl.contains(related))) {
+  if (related instanceof Element && interactive.contains(related)) {
     return
   }
-  scheduleHideLinkPopover(240)
+  if (related instanceof Element && linkPopoverEl.contains(related)) {
+    // 鼠标已进入浮条，取消途中经过其他链接时可能残留的切换定时器
+    clearTimeout(popoverHoverOpenTimer)
+    return
+  }
+  scheduleHideLinkPopover(340)
 })
 
 editorRootEl?.addEventListener('mouseup', () => {
   scheduleUpdateSelectionCommentPill()
 })
 
+let doneDateHoverDot = null
+let doneDateHideTimer = null
+
+function getCurrentFontScale() {
+  const raw = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--font-scale'))
+  return Number.isFinite(raw) && raw > 0 ? raw : 1
+}
+
+function showDoneDateTooltipFor(dotEl) {
+  if (!dotEl) return
+  const dateStr = dotEl.getAttribute('data-done-date') || ''
+  if (!dateStr) return
+  clearTimeout(doneDateHideTimer)
+  doneDateHideTimer = null
+  doneDateHoverDot = dotEl
+  const rect = dotEl.getBoundingClientRect()
+  const scale = getCurrentFontScale()
+  const anchorX = rect.left + 9 * scale
+  const anchorY = rect.top + rect.height / 2
+  postToSwift({
+    type: 'doneDateTooltip',
+    visible: true,
+    date: dateStr,
+    x: anchorX,
+    y: anchorY,
+  })
+}
+
+function hideDoneDateTooltip(immediate = false) {
+  clearTimeout(doneDateHideTimer)
+  doneDateHideTimer = null
+  const dismiss = () => {
+    if (!doneDateHoverDot && !immediate) return
+    doneDateHoverDot = null
+    postToSwift({ type: 'doneDateTooltip', visible: false })
+  }
+  if (immediate) {
+    dismiss()
+  } else {
+    doneDateHideTimer = setTimeout(dismiss, 55)
+  }
+}
+
+editorRootEl?.addEventListener('mouseover', (e) => {
+  const dot = e.target instanceof Element ? e.target.closest('.obsidian-done-dot') : null
+  if (dot && dot !== doneDateHoverDot) {
+    showDoneDateTooltipFor(dot)
+  }
+})
+
+editorRootEl?.addEventListener('mouseout', (e) => {
+  if (!doneDateHoverDot) return
+  const leavingDot = e.target instanceof Element ? e.target.closest('.obsidian-done-dot') : null
+  if (leavingDot !== doneDateHoverDot) return
+  const nextDot = e.relatedTarget instanceof Element ? e.relatedTarget.closest('.obsidian-done-dot') : null
+  if (nextDot === doneDateHoverDot) return
+  if (nextDot) {
+    showDoneDateTooltipFor(nextDot)
+  } else {
+    hideDoneDateTooltip(false)
+  }
+})
+
+editorRootEl?.addEventListener('pointerdown', () => {
+  if (doneDateHoverDot) hideDoneDateTooltip(true)
+})
+
+document.addEventListener('mouseleave', () => {
+  if (doneDateHoverDot) hideDoneDateTooltip(true)
+})
+
+window.addEventListener('blur', () => {
+  if (doneDateHoverDot) hideDoneDateTooltip(true)
+})
+
 const onViewportScroll = () => {
+  if (doneDateHoverDot) hideDoneDateTooltip(true)
   if (activePopoverCtx) hideLinkPopover()
   if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
+  if (slashMenuState.open) closeSlashMenu({ restoreFocus: false })
+  if (wikiMentionState.open) closeWikiMentionMenu({ restoreFocus: false })
   hideSelectionCommentPill()
   updateScrollEdgeFades()
 }
@@ -1562,14 +1941,1716 @@ document.addEventListener('keydown', (e) => {
   if (meta && !alt && !shift && e.code === 'KeyK') {
     e.preventDefault()
     postToSwift({ type: 'toggleCommandPalette' })
+    return
+  }
+  if (meta && !alt && !shift && e.code === 'Slash') {
+    e.preventDefault()
+    toggleSlashMenuByShortcut()
+    return
+  }
+  if (meta && !alt && !shift && e.code === 'KeyL') {
+    e.preventDefault()
+    toggleWikiLinkMenuByShortcut()
+    return
   }
 })
 
+// MARK: - Notion 风格 `/` 与 `⌘/` 单行操作命令菜单（选择后生效，不做实时预览）
+
+const slashMenuEl = document.createElement('div')
+slashMenuEl.id = 'slash-command-menu'
+slashMenuEl.className = 'slash-command-menu hidden'
+
+const slashSearchWrapEl = document.createElement('div')
+slashSearchWrapEl.className = 'slash-search-wrap hidden'
+slashSearchWrapEl.innerHTML = `<span class="slash-search-icon"><svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.4"/><path d="M10.8 10.8L13.8 13.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></span>`
+
+const slashSearchInputEl = document.createElement('input')
+slashSearchInputEl.type = 'text'
+slashSearchInputEl.className = 'slash-search-input'
+slashSearchWrapEl.appendChild(slashSearchInputEl)
+
+const slashListEl = document.createElement('div')
+slashListEl.className = 'slash-list'
+
+slashMenuEl.appendChild(slashSearchWrapEl)
+slashMenuEl.appendChild(slashListEl)
+document.body.appendChild(slashMenuEl)
+
+function getSlashCommandCatalog() {
+  return [
+    {
+      id: 'paragraph',
+      group: 'turnInto',
+      icon: 'T',
+      label: tEditor('正文', 'Text'),
+      hint: '',
+      keywords: 'text p paragraph normal body 正文 文本 段落 普通',
+    },
+    {
+      id: 'heading1',
+      group: 'turnInto',
+      icon: 'H1',
+      label: tEditor('一级标题', 'Heading 1'),
+      hint: '#',
+      keywords: 'h1 heading1 title 标题 一级标题 大标题',
+    },
+    {
+      id: 'heading2',
+      group: 'turnInto',
+      icon: 'H2',
+      label: tEditor('二级标题', 'Heading 2'),
+      hint: '##',
+      keywords: 'h2 heading2 subtitle 标题 二级标题',
+    },
+    {
+      id: 'heading3',
+      group: 'turnInto',
+      icon: 'H3',
+      label: tEditor('三级标题', 'Heading 3'),
+      hint: '###',
+      keywords: 'h3 heading3 标题 三级标题 小标题',
+    },
+    {
+      id: 'taskList',
+      group: 'turnInto',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="3" stroke="currentColor" stroke-width="1.35"/><path d="M5.2 8.2L7.2 10.2L11 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('待办清单', 'To-do List'),
+      hint: '[]',
+      keywords: 'todo task checkbox check checklist 待办 任务 清单 复选框',
+    },
+    {
+      id: 'bulletList',
+      group: 'turnInto',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="3.2" cy="4.2" r="1.2" fill="currentColor"/><circle cx="3.2" cy="8" r="1.2" fill="currentColor"/><circle cx="3.2" cy="11.8" r="1.2" fill="currentColor"/><path d="M6.4 4.2H13.5M6.4 8H13.5M6.4 11.8H13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('无序列表', 'Bulleted List'),
+      hint: '-',
+      keywords: 'bullet ul list 无序 列表 项目符号',
+    },
+    {
+      id: 'orderedList',
+      group: 'turnInto',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.6 4.8H4.1V2.6L2.7 3.2M2.5 8.8H4.3M2.6 12.6H4.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.8 4.2H13.5M6.8 8H13.5M6.8 11.8H13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('有序列表', 'Numbered List'),
+      hint: '1.',
+      keywords: 'ordered ol number numbered 有序 编号 数字 列表',
+    },
+    {
+      id: 'blockquote',
+      group: 'turnInto',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 3V13" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M6.6 5H13.2M6.6 8.2H12.2M6.6 11.4H10.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('引用块', 'Quote'),
+      hint: '>',
+      keywords: 'quote blockquote callout 引用 引述',
+    },
+    {
+      id: 'codeBlock',
+      group: 'turnInto',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M5.5 4.5L2.2 8L5.5 11.5M10.5 4.5L13.8 8L10.5 11.5M8.8 3.5L7.2 12.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('代码块', 'Code Block'),
+      hint: '```',
+      keywords: 'code codeblock snippet 代码 代码块',
+    },
+    {
+      id: 'hr',
+      group: 'insert',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.2 8H13.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('分割线', 'Divider'),
+      hint: '---',
+      keywords: 'hr divider line separator rule 分割线 分隔线 横线',
+    },
+    {
+      id: 'image',
+      group: 'insert',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2" y="2.8" width="12" height="10.4" rx="2.2" stroke="currentColor" stroke-width="1.35"/><circle cx="5.6" cy="6.2" r="1.1" fill="currentColor"/><path d="M3.2 11.6L6.6 8.4L9.2 10.6L11.2 8.8L13.4 11.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('插入图片', 'Image'),
+      hint: '',
+      keywords: 'image img photo picture 插入图片 图片 照片',
+    },
+    {
+      id: 'table',
+      group: 'insert',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M2.2 6.4H13.8M2.2 9.8H13.8M6.4 6.4V13.2M10.2 6.4V13.2" stroke="currentColor" stroke-width="1.15"/></svg>`,
+      isSvg: true,
+      label: tEditor('插入表格', 'Table'),
+      hint: '3×2',
+      keywords: 'table grid sheet 表格',
+    },
+    {
+      id: 'date',
+      group: 'insert',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="3.2" width="11.6" height="10.4" rx="2.2" stroke="currentColor" stroke-width="1.3"/><path d="M5.2 2V4.2M10.8 2V4.2M2.2 6.4H13.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('今日日期', "Today's Date"),
+      hint: '',
+      keywords: 'date today time calendar 日期 今天 时间',
+    },
+    {
+      id: 'comment',
+      group: 'line',
+      icon: COMMENT_ADD_SVG,
+      isSvg: true,
+      label: tEditor('添加行注释', 'Add Line Comment'),
+      hint: '⌘⇧M',
+      keywords: 'comment note annotate 注释 批注 评论',
+    },
+    {
+      id: 'duplicateLine',
+      group: 'line',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="8.5" height="8.5" rx="2" stroke="currentColor" stroke-width="1.35"/><path d="M11 5V3.5C11 2.67 10.33 2 9.5 2H3.5C2.67 2 2 2.67 2 3.5V9.5C2 10.33 2.67 11 3.5 11H5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('复制当前行', 'Duplicate Line'),
+      hint: '',
+      keywords: 'duplicate copy clone line 复制 克隆 复写 当前行',
+    },
+    {
+      id: 'deleteLine',
+      group: 'line',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.5H12.8M6.2 4.5V3.1C6.2 2.77 6.47 2.5 6.8 2.5H9.2C9.53 2.5 9.8 2.77 9.8 3.1V4.5M5 4.5L5.5 12.6C5.53 13.1 5.95 13.5 6.45 13.5H9.55C10.05 13.5 10.47 13.1 10.5 12.6L11 4.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('删除当前行', 'Delete Line'),
+      hint: '',
+      danger: true,
+      keywords: 'delete remove clear line 删除 移除 清除 当前行',
+    },
+  ]
+}
+
+function getSlashGroupTitle(groupKey) {
+  switch (groupKey) {
+    case 'turnInto':
+      return tEditor('转换为', 'Turn into')
+    case 'insert':
+      return tEditor('插入', 'Insert')
+    case 'line':
+      return tEditor('行操作', 'Line actions')
+    default:
+      return ''
+  }
+}
+
+function filterSlashCommands(rawQuery) {
+  const q = String(rawQuery || '').trim().toLowerCase()
+  const all = getSlashCommandCatalog()
+  if (!q) return all
+  return all.filter((item) => {
+    const hay = `${item.label} ${item.keywords} ${item.id}`.toLowerCase()
+    return hay.includes(q)
+  })
+}
+
+let slashAnchorRect = null
+let slashSearchSyncToken = 0
+let slashSelectionScrollToken = 0
+
+function emitSlashMenuToSwift() {
+  if (!slashMenuState.open) {
+    postToSwift({ type: 'slashMenu', visible: false })
+    return
+  }
+  const items = slashMenuState.filteredItems || []
+  if (slashMenuState.selectedIndex >= items.length) {
+    slashMenuState.selectedIndex = 0
+  }
+  if (slashMenuState.selectedIndex < 0) {
+    slashMenuState.selectedIndex = Math.max(0, items.length - 1)
+  }
+
+  const mappedItems = items.map((item) => ({
+    commandId: String(item.id || ''),
+    group: String(item.group || ''),
+    groupTitle: getSlashGroupTitle(item.group),
+    iconText: item.isSvg ? '' : String(item.icon || ''),
+    label: String(item.label || ''),
+    hint: String(item.hint || ''),
+    isDanger: Boolean(item.danger),
+  }))
+
+  postToSwift({
+    type: 'slashMenu',
+    visible: true,
+    mode: slashMenuState.mode,
+    showSearchInput: slashMenuState.mode === 'shortcut',
+    searchText: slashMenuState.query || '',
+    searchSyncToken: slashSearchSyncToken,
+    items: mappedItems,
+    selectedIndex: slashMenuState.selectedIndex,
+    scrollSelectionToken: slashSelectionScrollToken,
+    emptyText: tEditor('没有匹配的命令', 'No matching commands'),
+    anchor: serializeAnchorRect(slashAnchorRect),
+  })
+}
+
+function positionSlashMenu(anchorRect) {
+  if (anchorRect) {
+    slashAnchorRect = anchorRect
+  }
+  slashMenuEl.classList.add('hidden')
+  slashMenuEl.classList.remove('visible')
+  emitSlashMenuToSwift()
+}
+
+function renderSlashMenuList() {
+  const items = filterSlashCommands(slashMenuState.query)
+  slashMenuState.filteredItems = items
+  if (slashMenuState.selectedIndex >= items.length) {
+    slashMenuState.selectedIndex = 0
+  }
+  if (slashMenuState.selectedIndex < 0) {
+    slashMenuState.selectedIndex = Math.max(0, items.length - 1)
+  }
+  slashMenuEl.classList.add('hidden')
+  slashMenuEl.classList.remove('visible')
+  emitSlashMenuToSwift()
+}
+
+function updateSlashActiveHighlight() {
+  emitSlashMenuToSwift()
+}
+
+function closeSlashMenu({ restoreFocus = false, markDismissed = false } = {}) {
+  if (markDismissed && slashMenuState.mode === 'slash' && slashMenuState.slashRange) {
+    slashMenuState.dismissedSlashPos = slashMenuState.slashRange.from
+  }
+  const savedSel = slashMenuState.savedSelection
+  slashMenuState.open = false
+  slashMenuState.query = ''
+  slashMenuState.selectedIndex = 0
+  slashMenuState.slashRange = null
+  slashMenuState.savedSelection = null
+  slashMenuState.filteredItems = []
+  slashAnchorRect = null
+  slashSearchInputEl.value = ''
+  slashSearchWrapEl.classList.add('hidden')
+  slashMenuEl.classList.add('hidden')
+  slashMenuEl.classList.remove('visible')
+  postToSwift({ type: 'slashMenu', visible: false })
+  if (restoreFocus) {
+    if (savedSel) {
+      const maxPos = editor.state.doc.content.size
+      const safeFrom = Math.min(Math.max(savedSel.from, 0), maxPos)
+      const safeTo = Math.min(Math.max(savedSel.to, 0), maxPos)
+      editor.chain().focus().setTextSelection({ from: safeFrom, to: safeTo }).run()
+    } else {
+      editor.commands.focus()
+    }
+  }
+}
+
+function detectSlashTrigger() {
+  const { state } = editor
+  const { selection } = state
+  if (!selection || !selection.empty) return null
+  if (editor.isActive('codeBlock')) return null
+
+  const { $from } = selection
+  const parentName = $from.parent.type.name
+  if (parentName !== 'paragraph' && parentName !== 'heading') return null
+
+  const blockStart = $from.start()
+  const textBefore = state.doc.textBetween(blockStart, selection.from, '\n', '\0')
+  const match = textBefore.match(/(?:^|\s)\/([^\s\/]{0,24})$/)
+  if (!match) return null
+
+  const query = match[1] || ''
+  const slashFrom = selection.from - query.length - 1
+  if (slashFrom < blockStart) return null
+  if (state.doc.textBetween(slashFrom, slashFrom + 1, '\n', '\0') !== '/') return null
+
+  return {
+    from: slashFrom,
+    to: selection.from,
+    query,
+  }
+}
+
+function updateSlashMenuFromEditor() {
+  if (isLoadingExternal || isEditingHeaderTitle) {
+    if (slashMenuState.open) closeSlashMenu({ restoreFocus: false })
+    return
+  }
+  if (slashMenuState.open && slashMenuState.mode === 'shortcut') {
+    return
+  }
+
+  const trigger = detectSlashTrigger()
+  if (!trigger) {
+    slashMenuState.dismissedSlashPos = null
+    if (slashMenuState.open) {
+      closeSlashMenu({ restoreFocus: false })
+    }
+    return
+  }
+
+  if (slashMenuState.dismissedSlashPos === trigger.from) {
+    return
+  }
+
+  hideLinkPopover()
+  hideSelectionCommentPill()
+  if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
+
+  const queryChanged = !slashMenuState.open || slashMenuState.query !== trigger.query
+  slashMenuState.open = true
+  slashMenuState.mode = 'slash'
+  slashMenuState.slashRange = { from: trigger.from, to: trigger.to }
+  slashMenuState.savedSelection = null
+  slashMenuState.query = trigger.query
+  if (queryChanged) {
+    slashMenuState.selectedIndex = 0
+  }
+
+  slashSearchWrapEl.classList.add('hidden')
+  slashMenuState.filteredItems = filterSlashCommands(slashMenuState.query)
+  if (slashMenuState.selectedIndex >= slashMenuState.filteredItems.length) {
+    slashMenuState.selectedIndex = 0
+  }
+
+  try {
+    const coords = editor.view.coordsAtPos(trigger.from)
+    positionSlashMenu({
+      left: coords.left,
+      right: coords.right,
+      top: coords.top,
+      bottom: coords.bottom,
+    })
+  } catch {
+    emitSlashMenuToSwift()
+  }
+}
+
+function openSlashMenuByShortcut() {
+  if (isLoadingExternal || isEditingHeaderTitle) return
+  hideLinkPopover()
+  hideSelectionCommentPill()
+  if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
+
+  const { state, view } = editor
+  const { selection } = state
+  slashMenuState.open = true
+  slashMenuState.mode = 'shortcut'
+  slashMenuState.query = ''
+  slashMenuState.selectedIndex = 0
+  slashMenuState.slashRange = null
+  slashMenuState.savedSelection = { from: selection.from, to: selection.to }
+
+  slashSearchInputEl.placeholder = tEditor('筛选当前行操作…', 'Filter line actions…')
+  slashSearchInputEl.value = ''
+  slashSearchSyncToken += 1
+  slashSearchWrapEl.classList.add('hidden')
+  slashMenuState.filteredItems = filterSlashCommands('')
+
+  try {
+    const pos = Math.min(Math.max(selection.head, 0), state.doc.content.size)
+    const coords = view.coordsAtPos(pos)
+    positionSlashMenu({
+      left: coords.left,
+      right: coords.right,
+      top: coords.top,
+      bottom: coords.bottom,
+    })
+  } catch {
+    positionSlashMenu({ left: 32, right: 32, top: 90, bottom: 112 })
+  }
+}
+
+function toggleSlashMenuByShortcut() {
+  if (slashMenuState.open && slashMenuState.mode === 'shortcut') {
+    closeSlashMenu({ restoreFocus: true })
+  } else {
+    openSlashMenuByShortcut()
+  }
+}
+
+function findCurrentLineTargetNode(state) {
+  const { $from } = state.selection
+  // 优先匹配列表项 / 任务项，实现精准单行操作
+  for (let d = $from.depth; d >= 1; d--) {
+    const node = $from.node(d)
+    if (node.type.name === 'taskItem' || node.type.name === 'listItem') {
+      return {
+        node,
+        depth: d,
+        from: $from.before(d),
+        to: $from.after(d),
+        parentListDepth: d - 1,
+      }
+    }
+  }
+  // 否则匹配顶层块级节点
+  if ($from.depth >= 1) {
+    return {
+      node: $from.node(1),
+      depth: 1,
+      from: $from.before(1),
+      to: $from.after(1),
+      parentListDepth: null,
+    }
+  }
+  return null
+}
+
+function liftOutOfListAndBlockquote() {
+  if (editor.isActive('taskList')) {
+    editor.chain().focus().toggleTaskList().run()
+  } else if (editor.isActive('bulletList')) {
+    editor.chain().focus().toggleBulletList().run()
+  } else if (editor.isActive('orderedList')) {
+    editor.chain().focus().toggleOrderedList().run()
+  }
+  if (editor.isActive('blockquote')) {
+    editor.chain().focus().toggleBlockquote().run()
+  }
+}
+
+function insertSimpleMarkdownTable() {
+  const { state, schema } = editor
+  const { table, tableRow, tableHeader, tableCell } = schema.nodes
+  if (!table || !tableRow || !tableHeader || !tableCell) return
+
+  const headerRow = tableRow.create(null, [
+    tableHeader.create(null, schema.text(tEditor('列 1', 'Column 1'))),
+    tableHeader.create(null, schema.text(tEditor('列 2', 'Column 2'))),
+    tableHeader.create(null, schema.text(tEditor('列 3', 'Column 3'))),
+  ])
+  const bodyRow = tableRow.create(null, [
+    tableCell.create(),
+    tableCell.create(),
+    tableCell.create(),
+  ])
+  const tableNode = table.create(null, [headerRow, bodyRow])
+
+  const { $from } = state.selection
+  let tr = state.tr
+  const isEmptyTopPara =
+    $from.depth === 1 &&
+    $from.parent.type.name === 'paragraph' &&
+    $from.parent.textContent.trim() === ''
+
+  let insertPos
+  if (isEmptyTopPara) {
+    insertPos = $from.before(1)
+    tr = tr.replaceWith($from.before(1), $from.after(1), [tableNode, schema.nodes.paragraph.create()])
+  } else {
+    insertPos = $from.after(1)
+    tr = tr.insert(insertPos, [tableNode, schema.nodes.paragraph.create()])
+  }
+  editor.view.dispatch(tr)
+  editor.commands.focus(Math.min(insertPos + 3, editor.state.doc.content.size))
+}
+
+function formatTodayDateString() {
+  const now = new Date()
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function executeSlashCommand(item) {
+  if (!item) return
+  const mode = slashMenuState.mode
+  const slashRange = slashMenuState.slashRange
+  const savedSel = slashMenuState.savedSelection
+
+  closeSlashMenu({ restoreFocus: false })
+
+  // 1. 恢复焦点并清理 `/关键词`（仅输入 `/` 模式）
+  if (mode === 'slash' && slashRange) {
+    const maxSize = editor.state.doc.content.size
+    const from = Math.min(Math.max(slashRange.from, 0), maxSize)
+    const to = Math.min(Math.max(slashRange.to, from), maxSize)
+    if (to > from) {
+      editor.chain().focus().deleteRange({ from, to }).run()
+    } else {
+      editor.commands.focus()
+    }
+  } else if (savedSel) {
+    const maxSize = editor.state.doc.content.size
+    const safeFrom = Math.min(Math.max(savedSel.from, 0), maxSize)
+    const safeTo = Math.min(Math.max(savedSel.to, 0), maxSize)
+    editor.chain().focus().setTextSelection({ from: safeFrom, to: safeTo }).run()
+  } else {
+    editor.commands.focus()
+  }
+
+  // 2. 确认后执行对应的单行操作命令
+  switch (item.id) {
+    case 'paragraph':
+      liftOutOfListAndBlockquote()
+      editor.chain().focus().setParagraph().run()
+      break
+    case 'heading1':
+      liftOutOfListAndBlockquote()
+      editor.chain().focus().setHeading({ level: 1 }).run()
+      break
+    case 'heading2':
+      liftOutOfListAndBlockquote()
+      editor.chain().focus().setHeading({ level: 2 }).run()
+      break
+    case 'heading3':
+      liftOutOfListAndBlockquote()
+      editor.chain().focus().setHeading({ level: 3 }).run()
+      break
+    case 'taskList':
+      if (!editor.isActive('taskList')) {
+        editor.chain().focus().toggleTaskList().run()
+      }
+      break
+    case 'bulletList':
+      if (!editor.isActive('bulletList')) {
+        editor.chain().focus().toggleBulletList().run()
+      }
+      break
+    case 'orderedList':
+      if (!editor.isActive('orderedList')) {
+        editor.chain().focus().toggleOrderedList().run()
+      }
+      break
+    case 'blockquote':
+      if (!editor.isActive('blockquote')) {
+        editor.chain().focus().toggleBlockquote().run()
+      }
+      break
+    case 'codeBlock':
+      if (!editor.isActive('codeBlock')) {
+        editor.chain().focus().toggleCodeBlock().run()
+      }
+      break
+    case 'hr':
+      editor.chain().focus().setHorizontalRule().run()
+      break
+    case 'image':
+      postToSwift({ type: 'pickImage' })
+      break
+    case 'table':
+      insertSimpleMarkdownTable()
+      break
+    case 'date':
+      editor.chain().focus().insertContent(formatTodayDateString()).run()
+      break
+    case 'comment':
+      triggerCommentForCurrentLine()
+      break
+    case 'duplicateLine': {
+      const { state } = editor
+      const target = findCurrentLineTargetNode(state)
+      if (!target) break
+      const cloned = target.node.type.create(
+        { ...target.node.attrs },
+        target.node.content,
+        target.node.marks
+      )
+      const tr = state.tr.insert(target.to, cloned)
+      editor.view.dispatch(tr)
+      const focusPos = Math.min(target.to + 2, editor.state.doc.content.size)
+      editor.commands.focus(focusPos)
+      break
+    }
+    case 'deleteLine': {
+      const { state, schema } = editor
+      const target = findCurrentLineTargetNode(state)
+      if (!target) break
+      let delFrom = target.from
+      let delTo = target.to
+      if (target.parentListDepth !== null) {
+        const parentList = state.selection.$from.node(target.parentListDepth)
+        if (parentList.childCount <= 1) {
+          delFrom = state.selection.$from.before(target.parentListDepth)
+          delTo = state.selection.$from.after(target.parentListDepth)
+        }
+      }
+      let tr = state.tr.delete(delFrom, delTo)
+      if (tr.doc.childCount === 0) {
+        tr = tr.insert(0, schema.nodes.paragraph.create())
+      }
+      editor.view.dispatch(tr)
+      const nextPos = Math.min(Math.max(delFrom, 1), editor.state.doc.content.size)
+      editor.commands.focus(nextPos)
+      break
+    }
+  }
+}
+
+function handleSlashMenuEditorKeyDown(event) {
+  if (!slashMenuState.open) return false
+  if (slashMenuState.mode !== 'slash') return false
+
+  const count = slashMenuState.filteredItems.length
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    if (count > 0) {
+      slashMenuState.selectedIndex = (slashMenuState.selectedIndex + 1) % count
+      slashSelectionScrollToken += 1
+      updateSlashActiveHighlight()
+    }
+    return true
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (count > 0) {
+      slashMenuState.selectedIndex = (slashMenuState.selectedIndex - 1 + count) % count
+      slashSelectionScrollToken += 1
+      updateSlashActiveHighlight()
+    }
+    return true
+  }
+  if (event.key === 'Enter' || event.key === 'Tab') {
+    if (count > 0) {
+      event.preventDefault()
+      executeSlashCommand(slashMenuState.filteredItems[slashMenuState.selectedIndex])
+      return true
+    }
+    closeSlashMenu({ restoreFocus: false })
+    return false
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeSlashMenu({ restoreFocus: true, markDismissed: true })
+    return true
+  }
+  return false
+}
+
+slashSearchInputEl.addEventListener('input', () => {
+  slashMenuState.query = slashSearchInputEl.value
+  slashMenuState.selectedIndex = 0
+  renderSlashMenuList()
+})
+
+slashSearchInputEl.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.keyCode === 229) return
+  const count = slashMenuState.filteredItems.length
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (count > 0) {
+      slashMenuState.selectedIndex = (slashMenuState.selectedIndex + 1) % count
+      updateSlashActiveHighlight()
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (count > 0) {
+      slashMenuState.selectedIndex = (slashMenuState.selectedIndex - 1 + count) % count
+      updateSlashActiveHighlight()
+    }
+  } else if (e.key === 'Enter' || e.key === 'Tab') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (count > 0) {
+      executeSlashCommand(slashMenuState.filteredItems[slashMenuState.selectedIndex])
+    } else {
+      closeSlashMenu({ restoreFocus: true })
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeSlashMenu({ restoreFocus: true })
+  } else if (e.metaKey && !e.altKey && !e.shiftKey && e.code === 'Slash') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeSlashMenu({ restoreFocus: true })
+  }
+})
+
+document.addEventListener(
+  'mousedown',
+  (e) => {
+    if (slashMenuState.open) {
+      const target = e.target
+      if (!(target instanceof Element && slashMenuEl.contains(target))) {
+        closeSlashMenu({ restoreFocus: false })
+      }
+    }
+    if (wikiMentionState.open) {
+      const target = e.target
+      if (!(target instanceof Element && wikiMentionMenuEl.contains(target))) {
+        closeWikiMentionMenu({ restoreFocus: false })
+      }
+    }
+  },
+  true
+)
+
+// MARK: - `@` 插入 Obsidian 原生双链与划词建双链（支持全库笔记 / `#标题` / `^内容行`）
+
+const wikiMentionMenuEl = document.createElement('div')
+wikiMentionMenuEl.id = 'wiki-mention-menu'
+wikiMentionMenuEl.className = 'wiki-mention-menu hidden'
+
+const wikiSearchWrapEl = document.createElement('div')
+wikiSearchWrapEl.className = 'wiki-mention-search-wrap hidden'
+wikiSearchWrapEl.innerHTML = `<span class="slash-search-icon">${WIKI_LINK_ACTION_SVG}</span>`
+
+const wikiSearchInputEl = document.createElement('input')
+wikiSearchInputEl.type = 'text'
+wikiSearchInputEl.className = 'wiki-mention-search-input'
+wikiSearchWrapEl.appendChild(wikiSearchInputEl)
+
+const wikiContextEl = document.createElement('div')
+wikiContextEl.className = 'wiki-mention-context hidden'
+
+const wikiListEl = document.createElement('div')
+wikiListEl.className = 'wiki-mention-list'
+
+const wikiGuideEl = document.createElement('div')
+wikiGuideEl.className = 'wiki-mention-guide'
+
+wikiMentionMenuEl.appendChild(wikiSearchWrapEl)
+wikiMentionMenuEl.appendChild(wikiContextEl)
+wikiMentionMenuEl.appendChild(wikiListEl)
+wikiMentionMenuEl.appendChild(wikiGuideEl)
+document.body.appendChild(wikiMentionMenuEl)
+
+const WIKI_MENU_NOTE_ICON = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4.2 2.4H9.4L12.6 5.6V13.2C12.6 13.75 12.15 14.2 11.6 14.2H4.2C3.65 14.2 3.2 13.75 3.2 13.2V3.4C3.2 2.85 3.65 2.4 4.2 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M9.2 2.5V5.8H12.5" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>`
+
+let wikiSearchSyncToken = 0
+let wikiSelectionScrollToken = 0
+
+function emitWikiMentionMenuToSwift() {
+  if (!wikiMentionState.open) {
+    postToSwift({ type: 'wikiMentionMenu', visible: false })
+    return
+  }
+  const { stage, items, selectedNote, mode } = wikiMentionState
+  if (wikiMentionState.selectedIndex >= items.length) {
+    wikiMentionState.selectedIndex = 0
+  }
+  if (wikiMentionState.selectedIndex < 0) {
+    wikiMentionState.selectedIndex = Math.max(0, items.length - 1)
+  }
+
+  const noteLabel = selectedNote?.isCurrent || !selectedNote
+    ? tEditor('当前笔记', 'Current Note')
+    : selectedNote.title
+  const suffix = stage === 'heading' ? tEditor(' · # 标题', ' · # Headings') : tEditor(' · ^ 内容行', ' · ^ Blocks')
+  const contextTitle = stage === 'note' ? '' : `${noteLabel}${suffix}`
+
+  const emptyText =
+    stage === 'heading'
+      ? tEditor('未找到匹配的标题', 'No matching headings')
+      : stage === 'block'
+        ? tEditor('未找到匹配的内容行', 'No matching lines')
+        : tEditor('未找到匹配的笔记', 'No matching notes')
+
+  const mappedItems = items.map((item) => {
+    if (stage === 'note') {
+      return {
+        title: String(item.title || ''),
+        subtitle: item.isCurrent ? tEditor('当前笔记', 'Current note') : String(item.folder || ''),
+        iconKind: 'note',
+        badgeText: '',
+      }
+    }
+    if (stage === 'heading') {
+      return {
+        title: String(item.text || ''),
+        subtitle: '',
+        iconKind: 'heading',
+        badgeText: `H${item.level || 1}`,
+      }
+    }
+    return {
+      title: String(item.text || ''),
+      subtitle: '',
+      iconKind: 'block',
+      badgeText: item.level > 0 ? `H${item.level}` : '¶',
+    }
+  })
+
+  postToSwift({
+    type: 'wikiMentionMenu',
+    visible: true,
+    mode,
+    stage,
+    showSearchInput: mode === 'selection',
+    searchText: wikiSearchInputEl.value || '',
+    searchSyncToken: wikiSearchSyncToken,
+    contextTitle,
+    items: mappedItems,
+    selectedIndex: wikiMentionState.selectedIndex,
+    scrollSelectionToken: wikiSelectionScrollToken,
+    emptyText,
+    anchor: serializeAnchorRect(wikiMentionState.anchorRect),
+  })
+}
+
+function closeWikiMentionMenu({ restoreFocus = false, markDismissed = false } = {}) {
+  if (markDismissed && wikiMentionState.mode === 'mention' && wikiMentionState.mentionRange) {
+    wikiMentionState.dismissedAtPos = wikiMentionState.mentionRange.from
+  }
+  const selToRestore = wikiMentionState.selectionRange
+  wikiMentionState.open = false
+  wikiMentionState.stage = 'note'
+  wikiMentionState.mentionRange = null
+  wikiMentionState.selectionRange = null
+  wikiMentionState.anchorRect = null
+  wikiMentionState.selectedNote = null
+  wikiMentionState.noteQuery = ''
+  wikiMentionState.targetQuery = ''
+  wikiMentionState.items = []
+  wikiMentionState.selectedIndex = 0
+  wikiMentionState.pendingBlockInsert = null
+  wikiSearchInputEl.value = ''
+  wikiSearchWrapEl.classList.add('hidden')
+  wikiContextEl.classList.add('hidden')
+  wikiMentionMenuEl.classList.add('hidden')
+  wikiMentionMenuEl.classList.remove('visible')
+  postToSwift({ type: 'wikiMentionMenu', visible: false })
+  if (restoreFocus) {
+    if (selToRestore) {
+      const maxPos = editor.state.doc.content.size
+      editor
+        .chain()
+        .focus()
+        .setTextSelection({
+          from: Math.min(Math.max(selToRestore.from, 0), maxPos),
+          to: Math.min(Math.max(selToRestore.to, 0), maxPos),
+        })
+        .run()
+    } else {
+      editor.commands.focus()
+    }
+  }
+}
+
+function positionWikiMentionMenu(anchorRect) {
+  if (anchorRect) {
+    wikiMentionState.anchorRect = anchorRect
+  }
+  wikiMentionMenuEl.classList.add('hidden')
+  wikiMentionMenuEl.classList.remove('visible')
+  emitWikiMentionMenuToSwift()
+}
+
+function cleanCurrentDocBlockText(raw) {
+  return String(raw || '')
+    .replace(/\s*\^[A-Za-z0-9-]{4,}\s*$/, '')
+    .replace(/\s*✅\s*\d{4}-\d{2}-\d{2}\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function extractCurrentDocTrailingBlockId(raw) {
+  const m = String(raw || '').match(/(?:^|\s)\^([A-Za-z0-9-]{4,})\s*$/)
+  return m ? m[1] : ''
+}
+
+function makeShortAliasPreview(text, maxLen = 28) {
+  const cleaned = String(text || '').trim()
+  if (cleaned.length <= maxLen) return cleaned
+  return `${cleaned.slice(0, maxLen)}…`
+}
+
+function extractCurrentDocTargets(mode, query) {
+  const { state } = editor
+  const q = String(query || '').trim().toLowerCase()
+  const items = []
+  const mentionFrom = wikiMentionState.mentionRange?.from ?? -1
+
+  state.doc.descendants((node, pos) => {
+    if (node.type.name === 'codeBlock') return false
+    if (mode === 'heading') {
+      if (node.type.name !== 'heading') return
+      const rawText = node.textContent || ''
+      const clean = cleanCurrentDocBlockText(rawText)
+      if (!clean) return
+      if (q && !clean.toLowerCase().includes(q)) return
+      items.push({
+        kind: 'heading',
+        text: clean,
+        level: node.attrs.level || 1,
+        nodePos: pos,
+        nodeEndPos: pos + node.nodeSize - 1,
+        existingBlockId: node.attrs?.blockId || extractCurrentDocTrailingBlockId(rawText),
+        preview: clean,
+        isLocalDoc: true,
+      })
+      return
+    }
+
+    if (node.type.name === 'heading' || node.type.name === 'paragraph') {
+      // 跳过正在输入 `@...` 的当前行，避免自己链接自己触发死循环
+      if (mentionFrom >= pos && mentionFrom <= pos + node.nodeSize) {
+        const withoutTrigger = (node.textContent || '').replace(/@[^\r\n]*$/, '').trim()
+        if (!withoutTrigger) return
+      }
+      const rawText = node.textContent || ''
+      const clean = cleanCurrentDocBlockText(rawText)
+      if (!clean) return
+      if (q && !clean.toLowerCase().includes(q)) return
+      items.push({
+        kind: 'block',
+        text: clean,
+        level: node.type.name === 'heading' ? (node.attrs.level || 1) : 0,
+        nodePos: pos,
+        nodeEndPos: pos + node.nodeSize - 1,
+        existingBlockId: node.attrs?.blockId || extractCurrentDocTrailingBlockId(rawText),
+        preview: makeShortAliasPreview(clean),
+        isLocalDoc: true,
+      })
+    }
+  })
+
+  return items.slice(0, 25)
+}
+
+function generateLocalBlockId(doc) {
+  const used = new Set()
+  doc.descendants((node) => {
+    if (node.attrs?.blockId) {
+      used.add(String(node.attrs.blockId).toLowerCase())
+    }
+    if (!node.isTextblock) return
+    const id = extractCurrentDocTrailingBlockId(node.textContent || '')
+    if (id) used.add(id.toLowerCase())
+  })
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789'
+  for (let attempt = 0; attempt < 32; attempt++) {
+    let candidate = ''
+    for (let i = 0; i < 6; i++) {
+      candidate += alphabet[Math.floor(Math.random() * alphabet.length)]
+    }
+    if (!used.has(candidate)) return candidate
+  }
+  return `b${Date.now().toString(36).slice(-5)}`
+}
+
+function parseAtExpression(raw) {
+  const str = String(raw || '')
+  const caretIdx = str.indexOf('^')
+  if (caretIdx !== -1) {
+    let notePart = str.slice(0, caretIdx)
+    if (notePart.endsWith('#')) {
+      notePart = notePart.slice(0, -1)
+    }
+    return {
+      stage: 'block',
+      notePart: notePart.trim(),
+      targetQuery: str.slice(caretIdx + 1),
+    }
+  }
+  const hashIdx = str.indexOf('#')
+  if (hashIdx !== -1) {
+    return {
+      stage: 'heading',
+      notePart: str.slice(0, hashIdx).trim(),
+      targetQuery: str.slice(hashIdx + 1),
+    }
+  }
+  return {
+    stage: 'note',
+    notePart: str,
+    targetQuery: '',
+  }
+}
+
+function enterWikiSubStage(subStage, explicitNote = null) {
+  // subStage: 'heading' | 'block'
+  const sep = subStage === 'heading' ? '#' : '^'
+  const activeItem =
+    explicitNote ||
+    (wikiMentionState.stage === 'note'
+      ? wikiMentionState.items[wikiMentionState.selectedIndex] || wikiMentionState.items[0]
+      : wikiMentionState.selectedNote)
+
+  if (activeItem) {
+    wikiMentionState.selectedNote = activeItem
+  }
+
+  const noteTitle = activeItem && !activeItem.isCurrent ? activeItem.title : ''
+
+  if (wikiMentionState.mode === 'mention' && wikiMentionState.mentionRange) {
+    const replacement = `@${noteTitle}${sep}`
+    const { from, to } = wikiMentionState.mentionRange
+    const maxPos = editor.state.doc.content.size
+    const safeFrom = Math.min(Math.max(from, 0), maxPos)
+    const safeTo = Math.min(Math.max(to, safeFrom), maxPos)
+    const tr = editor.state.tr.insertText(replacement, safeFrom, safeTo)
+    editor.view.dispatch(tr)
+    editor.commands.focus()
+    return
+  }
+
+  if (wikiMentionState.mode === 'selection') {
+    wikiSearchInputEl.value = `${noteTitle}${sep}`
+    wikiSearchSyncToken += 1
+    handleWikiSearchInputChange()
+  }
+}
+
+function advanceWikiStageForward() {
+  if (!wikiMentionState.open) return false
+  if (wikiMentionState.stage === 'note') {
+    const activeItem = wikiMentionState.items[wikiMentionState.selectedIndex] || wikiMentionState.items[0]
+    if (!activeItem) return false
+    enterWikiSubStage('heading', activeItem)
+    return true
+  }
+  if (wikiMentionState.stage === 'heading') {
+    enterWikiSubStage('block', wikiMentionState.selectedNote)
+    return true
+  }
+  if (wikiMentionState.stage === 'block') {
+    const activeItem = wikiMentionState.items[wikiMentionState.selectedIndex]
+    if (!activeItem) return false
+    selectWikiMentionItem(activeItem)
+    return true
+  }
+  return false
+}
+
+function stepWikiStageBackward() {
+  if (!wikiMentionState.open) return false
+  if (wikiMentionState.stage === 'block') {
+    enterWikiSubStage('heading', wikiMentionState.selectedNote)
+    return true
+  }
+  if (wikiMentionState.stage === 'heading') {
+    returnToWikiNoteStage()
+    return true
+  }
+  return false
+}
+
+function returnToWikiNoteStage() {
+  const prevSelected = wikiMentionState.selectedNote
+  wikiMentionState.restoreNotePath = prevSelected ? prevSelected.path : null
+  wikiMentionState.selectedNote = null
+  if (wikiMentionState.mode === 'mention' && wikiMentionState.mentionRange) {
+    const { from, to } = wikiMentionState.mentionRange
+    const maxPos = editor.state.doc.content.size
+    const safeFrom = Math.min(Math.max(from, 0), maxPos)
+    const safeTo = Math.min(Math.max(to, safeFrom), maxPos)
+    const tr = editor.state.tr.insertText('@', safeFrom, safeTo)
+    editor.view.dispatch(tr)
+    editor.commands.focus()
+    return
+  }
+  if (wikiMentionState.mode === 'selection') {
+    wikiSearchInputEl.value = ''
+    wikiSearchSyncToken += 1
+    handleWikiSearchInputChange()
+  }
+}
+
+function renderWikiMentionMenu() {
+  positionWikiMentionMenu()
+}
+
+function updateWikiMentionActiveHighlight() {
+  emitWikiMentionMenuToSwift()
+}
+
+function commitWikiLinkInsertion({ target, alias, range, localBlockAppend, appendTrailingSpace }) {
+  const { state, schema } = editor
+  const wikiType = schema.nodes.wikiLink
+  if (!wikiType || !target || !range) return
+
+  const maxSize = state.doc.content.size
+  const safeFrom = Math.min(Math.max(range.from, 0), maxSize)
+  const safeTo = Math.min(Math.max(range.to, safeFrom), maxSize)
+
+  let tr = state.tr
+  // 若链接的是当前笔记内尚未带 blockId 的某一行，直接写入节点隐藏属性（绝不向正文/链接末尾插入可见文字！）
+  if (localBlockAppend && typeof localBlockAppend.nodePos === 'number' && localBlockAppend.blockId) {
+    const targetNode = tr.doc.nodeAt(localBlockAppend.nodePos)
+    if (targetNode && (targetNode.type.name === 'paragraph' || targetNode.type.name === 'heading')) {
+      tr = tr.setNodeMarkup(localBlockAppend.nodePos, undefined, {
+        ...targetNode.attrs,
+        blockId: localBlockAppend.blockId,
+      })
+    }
+  }
+
+  const mappedFrom = tr.mapping.map(safeFrom)
+  const mappedTo = tr.mapping.map(safeTo)
+  const wikiNode = wikiType.create({
+    target: String(target),
+    alias: String(alias || ''),
+  })
+  tr = tr.replaceWith(mappedFrom, mappedTo, wikiNode)
+
+  // 插入后补一个空格让光标可自然继续输入（仅 @ 触发模式且后方无空格时）
+  if (appendTrailingSpace) {
+    const afterPos = mappedFrom + wikiNode.nodeSize
+    const nextChar = afterPos < tr.doc.content.size ? tr.doc.textBetween(afterPos, Math.min(afterPos + 1, tr.doc.content.size)) : ''
+    if (nextChar !== ' ') {
+      tr = tr.insertText(' ', afterPos)
+    }
+    tr = tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(afterPos + 1, tr.doc.content.size))))
+  }
+
+  editor.view.dispatch(tr)
+  editor.commands.focus()
+}
+
+function selectWikiMentionItem(item) {
+  if (!item) return
+  const mode = wikiMentionState.mode
+  const stage = wikiMentionState.stage
+  const range = mode === 'selection' ? wikiMentionState.selectionRange : wikiMentionState.mentionRange
+  const fixedAlias = mode === 'selection' ? (wikiMentionState.selectionRange?.alias || '') : ''
+  const selectedNote = wikiMentionState.selectedNote
+  const appendTrailingSpace = mode === 'mention' || Boolean(wikiMentionState.selectionRange?.appendSpace)
+
+  if (!range) {
+    closeWikiMentionMenu({ restoreFocus: true })
+    return
+  }
+
+  // 1. 选了整篇笔记
+  if (stage === 'note') {
+    const target = item.linkTarget || item.title
+    closeWikiMentionMenu({ restoreFocus: false })
+    commitWikiLinkInsertion({
+      target,
+      alias: fixedAlias,
+      range,
+      localBlockAppend: null,
+      appendTrailingSpace,
+    })
+    return
+  }
+
+  const isLocal = Boolean(item.isLocalDoc || !selectedNote || selectedNote.isCurrent)
+  const notePrefix = isLocal ? '' : (selectedNote.linkTarget || selectedNote.title)
+
+  // 2. 选了标题（#标题）
+  if (stage === 'heading') {
+    const target = `${notePrefix}#${item.text}`
+    closeWikiMentionMenu({ restoreFocus: false })
+    commitWikiLinkInsertion({
+      target,
+      alias: fixedAlias,
+      range,
+      localBlockAppend: null,
+      appendTrailingSpace,
+    })
+    return
+  }
+
+  // 3. 选了具体内容行（^blockId）
+  if (isLocal) {
+    const existingId = item.existingBlockId || ''
+    const blockId = existingId || generateLocalBlockId(editor.state.doc)
+    const target = `#^${blockId}`
+    const alias = fixedAlias || item.preview || item.text
+    const localAppend = existingId ? null : { nodePos: item.nodePos, blockId }
+    closeWikiMentionMenu({ restoreFocus: false })
+    commitWikiLinkInsertion({
+      target,
+      alias,
+      range,
+      localBlockAppend: localAppend,
+      appendTrailingSpace,
+    })
+    return
+  }
+
+  // 跨笔记内容行：已有 blockId 直接插入，否则请求 Swift 写入/复用原生 ^blockId 后回调插入
+  if (item.existingBlockId) {
+    const target = `${notePrefix}#^${item.existingBlockId}`
+    const alias = fixedAlias || item.preview || item.text
+    closeWikiMentionMenu({ restoreFocus: false })
+    commitWikiLinkInsertion({
+      target,
+      alias,
+      range,
+      localBlockAppend: null,
+      appendTrailingSpace,
+    })
+    return
+  }
+
+  wikiMentionState.reqId += 1
+  const reqId = wikiMentionState.reqId
+  wikiMentionState.pendingBlockInsert = {
+    reqId,
+    mode,
+    notePrefix,
+    alias: fixedAlias || item.preview || item.text,
+    range: { from: range.from, to: range.to },
+    appendTrailingSpace,
+  }
+  postToSwift({
+    type: 'ensureWikiBlockId',
+    reqId,
+    filePath: selectedNote.path,
+    lineIndex: item.lineIndex,
+  })
+}
+
+function findMatchingNoteInCache(notePart) {
+  const q = String(notePart || '').trim().toLowerCase()
+  if (!q) return null
+  if (wikiMentionState.selectedNote && wikiMentionState.selectedNote.title.toLowerCase() === q) {
+    return wikiMentionState.selectedNote
+  }
+  const pool = wikiMentionState.lastNotesCache || []
+  return (
+    pool.find((n) => n.title.toLowerCase() === q) ||
+    pool.find((n) => n.linkTarget.toLowerCase() === q) ||
+    pool.find((n) => n.title.toLowerCase().startsWith(q)) ||
+    pool.find((n) => n.title.toLowerCase().includes(q)) ||
+    null
+  )
+}
+
+function queryWikiMentionData(rawExpr, anchorRect) {
+  const parsed = parseAtExpression(rawExpr)
+  wikiMentionState.stage = parsed.stage
+  wikiMentionState.noteQuery = parsed.notePart
+  wikiMentionState.targetQuery = parsed.targetQuery
+  wikiMentionState.selectedIndex = 0
+
+  if (parsed.stage === 'note') {
+    wikiMentionState.selectedNote = null
+    wikiMentionState.reqId += 1
+    postToSwift({
+      type: 'searchWikiNotes',
+      reqId: wikiMentionState.reqId,
+      query: parsed.notePart,
+    })
+    if (anchorRect) positionWikiMentionMenu(anchorRect)
+    return
+  }
+
+  // `#标题` 或 `^内容行`
+  if (!parsed.notePart) {
+    wikiMentionState.selectedNote = {
+      path: '',
+      title: currentNoteTitle,
+      linkTarget: '',
+      isCurrent: true,
+    }
+    wikiMentionState.items = extractCurrentDocTargets(parsed.stage, parsed.targetQuery)
+    renderWikiMentionMenu()
+    if (anchorRect) positionWikiMentionMenu(anchorRect)
+    return
+  }
+
+  const matchedNote = findMatchingNoteInCache(parsed.notePart)
+  if (!matchedNote) {
+    // 若用户飞快直接盲打 `@笔记名#` 且缓存尚未命中，自动先补查一次笔记再接续查标题/行
+    wikiMentionState.selectedNote = null
+    wikiMentionState.reqId += 1
+    postToSwift({
+      type: 'searchWikiNotes',
+      reqId: wikiMentionState.reqId,
+      query: parsed.notePart,
+    })
+    if (anchorRect) positionWikiMentionMenu(anchorRect)
+    return
+  }
+
+  wikiMentionState.selectedNote = matchedNote
+  if (matchedNote.isCurrent) {
+    wikiMentionState.items = extractCurrentDocTargets(parsed.stage, parsed.targetQuery)
+    renderWikiMentionMenu()
+    if (anchorRect) positionWikiMentionMenu(anchorRect)
+    return
+  }
+
+  wikiMentionState.reqId += 1
+  postToSwift({
+    type: 'listWikiTargets',
+    reqId: wikiMentionState.reqId,
+    filePath: matchedNote.path,
+    mode: parsed.stage,
+    query: parsed.targetQuery,
+  })
+  if (anchorRect) positionWikiMentionMenu(anchorRect)
+}
+
+function detectWikiMentionTrigger() {
+  const { state } = editor
+  const { selection } = state
+  if (!selection || !selection.empty) return null
+  if (editor.isActive('codeBlock')) return null
+
+  const { $from } = selection
+  const parentName = $from.parent.type.name
+  if (parentName !== 'paragraph' && parentName !== 'heading') return null
+
+  const blockStart = $from.start()
+  const textBefore = state.doc.textBetween(blockStart, selection.from, '\n', '\0')
+  const match = textBefore.match(/(?:^|\s)@([^\r\n\0]{0,64})$/)
+  if (!match) return null
+
+  const rawExpr = match[1] || ''
+  // 若在普通句子里继续打了太多空格且无 #/^，自动避免误弹
+  if (!rawExpr.includes('#') && !rawExpr.includes('^') && (rawExpr.match(/\s/g) || []).length > 2) {
+    return null
+  }
+
+  const atFrom = selection.from - rawExpr.length - 1
+  if (atFrom < blockStart) return null
+  if (state.doc.textBetween(atFrom, atFrom + 1, '\n', '\0') !== '@') return null
+
+  return {
+    from: atFrom,
+    to: selection.from,
+    rawExpr,
+  }
+}
+
+function updateWikiMentionFromEditor() {
+  if (isLoadingExternal || isEditingHeaderTitle || slashMenuState.open) {
+    if (wikiMentionState.open && wikiMentionState.mode === 'mention') {
+      closeWikiMentionMenu({ restoreFocus: false })
+    }
+    return
+  }
+  if (wikiMentionState.open && wikiMentionState.mode === 'selection') {
+    return
+  }
+
+  const trigger = detectWikiMentionTrigger()
+  if (!trigger) {
+    wikiMentionState.dismissedAtPos = null
+    if (wikiMentionState.open) {
+      closeWikiMentionMenu({ restoreFocus: false })
+    }
+    return
+  }
+
+  if (wikiMentionState.dismissedAtPos === trigger.from) {
+    return
+  }
+
+  hideLinkPopover()
+  hideSelectionCommentPill()
+  if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
+
+  wikiMentionState.open = true
+  wikiMentionState.mode = 'mention'
+  wikiMentionState.mentionRange = { from: trigger.from, to: trigger.to }
+  wikiMentionState.selectionRange = null
+  wikiSearchWrapEl.classList.add('hidden')
+
+  let rect = null
+  try {
+    const coords = editor.view.coordsAtPos(trigger.from)
+    rect = { left: coords.left, right: coords.right, top: coords.top, bottom: coords.bottom }
+  } catch {}
+  queryWikiMentionData(trigger.rawExpr, rect)
+}
+
+function openWikiMentionForSelection({ from, to, alias, rect, appendSpace = false }) {
+  hideLinkPopover()
+  hideSelectionCommentPill()
+  if (slashMenuState.open) closeSlashMenu({ restoreFocus: false })
+  if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
+
+  wikiMentionState.open = true
+  wikiMentionState.mode = 'selection'
+  wikiMentionState.stage = 'note'
+  wikiMentionState.mentionRange = null
+  wikiMentionState.selectionRange = { from, to, alias, appendSpace: Boolean(appendSpace) }
+  wikiMentionState.selectedNote = null
+
+  wikiSearchInputEl.placeholder = tEditor('搜笔记、#标题 或 ^内容行…', 'Search note, #heading or ^line…')
+  wikiSearchInputEl.value = ''
+  wikiSearchSyncToken += 1
+  wikiSearchWrapEl.classList.add('hidden')
+
+  queryWikiMentionData('', rect)
+}
+
+function toggleWikiLinkMenuByShortcut() {
+  if (isLoadingExternal || isEditingHeaderTitle) return
+  if (wikiMentionState.open && wikiMentionState.mode === 'selection') {
+    closeWikiMentionMenu({ restoreFocus: true })
+    return
+  }
+  if (wikiMentionState.open) {
+    closeWikiMentionMenu({ restoreFocus: false })
+  }
+
+  const { state, view } = editor
+  const { selection } = state
+  if (editor.isActive('codeBlock')) return
+
+  const selectedText = selection.empty ? '' : state.doc.textBetween(selection.from, selection.to, ' ').trim()
+  let anchorRect = null
+  if (!selection.empty) {
+    const domSel = window.getSelection()
+    if (domSel && domSel.rangeCount > 0 && !domSel.isCollapsed) {
+      const r = domSel.getRangeAt(0).getBoundingClientRect()
+      if (r && (r.width > 0 || r.height > 0)) {
+        anchorRect = { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+      }
+    }
+  }
+  if (!anchorRect) {
+    try {
+      const pos = Math.min(Math.max(selection.head, 0), state.doc.content.size)
+      const c = view.coordsAtPos(pos)
+      anchorRect = { left: c.left, right: c.right, top: c.top, bottom: c.bottom }
+    } catch {
+      anchorRect = { left: 32, right: 32, top: 96, bottom: 118 }
+    }
+  }
+
+  openWikiMentionForSelection({
+    from: selection.from,
+    to: selection.to,
+    alias: selectedText,
+    rect: anchorRect,
+    appendSpace: selection.empty,
+  })
+}
+
+function handleWikiSearchInputChange() {
+  if (!wikiMentionState.open || wikiMentionState.mode !== 'selection') return
+  queryWikiMentionData(wikiSearchInputEl.value, null)
+}
+
+wikiSearchInputEl.addEventListener('input', handleWikiSearchInputChange)
+
+wikiSearchInputEl.addEventListener('keydown', (e) => {
+  if (e.isComposing || e.keyCode === 229) return
+  const count = wikiMentionState.items.length
+  const val = wikiSearchInputEl.value
+  const caretAtEnd = wikiSearchInputEl.selectionStart === val.length && wikiSearchInputEl.selectionEnd === val.length
+
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (count > 0) {
+      wikiMentionState.selectedIndex = (wikiMentionState.selectedIndex + 1) % count
+      updateWikiMentionActiveHighlight()
+    }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (count > 0) {
+      wikiMentionState.selectedIndex = (wikiMentionState.selectedIndex - 1 + count) % count
+      updateWikiMentionActiveHighlight()
+    }
+  } else if (e.key === 'ArrowRight' && caretAtEnd) {
+    if (advanceWikiStageForward()) {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+  } else if (e.key === 'ArrowLeft' && wikiMentionState.stage !== 'note') {
+    // 标题/内容行阶段，若查询词为空或光标位于分隔符右侧时，按 ← 直接返回上一级
+    if (!wikiMentionState.targetQuery || wikiSearchInputEl.selectionStart <= val.length - wikiMentionState.targetQuery.length) {
+      if (stepWikiStageBackward()) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+    }
+  } else if ((e.key === '#' || e.key === '^') && wikiMentionState.stage === 'note' && count > 0) {
+    // 关键修复：高亮任意一篇笔记时直接敲 # 或 ^，精准锁定该高亮笔记（而非误入当前笔记）
+    const activeItem = wikiMentionState.items[wikiMentionState.selectedIndex] || wikiMentionState.items[0]
+    if (activeItem) {
+      e.preventDefault()
+      e.stopPropagation()
+      enterWikiSubStage(e.key === '#' ? 'heading' : 'block', activeItem)
+    }
+  } else if (e.key === '^' && wikiMentionState.stage === 'heading') {
+    e.preventDefault()
+    e.stopPropagation()
+    enterWikiSubStage('block', wikiMentionState.selectedNote)
+  } else if (e.key === 'Enter' || e.key === 'Tab') {
+    e.preventDefault()
+    e.stopPropagation()
+    if (count > 0) {
+      selectWikiMentionItem(wikiMentionState.items[wikiMentionState.selectedIndex])
+    } else {
+      closeWikiMentionMenu({ restoreFocus: true })
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeWikiMentionMenu({ restoreFocus: true })
+  } else if (e.metaKey && !e.altKey && !e.shiftKey && e.code === 'KeyL') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeWikiMentionMenu({ restoreFocus: true })
+  }
+})
+
+function handleWikiMentionEditorKeyDown(event) {
+  if (!wikiMentionState.open || wikiMentionState.mode !== 'mention') return false
+
+  const count = wikiMentionState.items.length
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    if (count > 0) {
+      wikiMentionState.selectedIndex = (wikiMentionState.selectedIndex + 1) % count
+      wikiSelectionScrollToken += 1
+      updateWikiMentionActiveHighlight()
+    }
+    return true
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (count > 0) {
+      wikiMentionState.selectedIndex = (wikiMentionState.selectedIndex - 1 + count) % count
+      wikiSelectionScrollToken += 1
+      updateWikiMentionActiveHighlight()
+    }
+    return true
+  }
+  if (event.key === 'ArrowRight') {
+    if (advanceWikiStageForward()) {
+      event.preventDefault()
+      return true
+    }
+    return false
+  }
+  if (event.key === 'ArrowLeft' && wikiMentionState.stage !== 'note') {
+    if (!wikiMentionState.targetQuery) {
+      if (stepWikiStageBackward()) {
+        event.preventDefault()
+        return true
+      }
+    }
+    return false
+  }
+  if ((event.key === '#' || event.key === '^') && wikiMentionState.stage === 'note' && count > 0) {
+    const activeItem = wikiMentionState.items[wikiMentionState.selectedIndex] || wikiMentionState.items[0]
+    if (activeItem) {
+      event.preventDefault()
+      enterWikiSubStage(event.key === '#' ? 'heading' : 'block', activeItem)
+      return true
+    }
+  }
+  if (event.key === '^' && wikiMentionState.stage === 'heading') {
+    event.preventDefault()
+    enterWikiSubStage('block', wikiMentionState.selectedNote)
+    return true
+  }
+  if (event.key === 'Enter' || event.key === 'Tab') {
+    if (count > 0) {
+      event.preventDefault()
+      selectWikiMentionItem(wikiMentionState.items[wikiMentionState.selectedIndex])
+      return true
+    }
+    closeWikiMentionMenu({ restoreFocus: false })
+    return false
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeWikiMentionMenu({ restoreFocus: true, markDismissed: true })
+    return true
+  }
+  return false
+}
+
 const headerRowEl = document.getElementById('note-header-row')
 const headerTitleEl = document.getElementById('note-header-title')
+const headerErrorEl = document.getElementById('note-header-error')
 const headerFoldBtnEl = document.getElementById('note-header-fold-btn')
 let isPageFolded = false
 let currentNoteTitle = ''
+let headerErrorTimer = null
+
+function syncHeaderTitlePlaceholder() {
+  if (!headerTitleEl) return
+  headerTitleEl.setAttribute('data-placeholder', tEditor('无标题笔记', 'Untitled Note'))
+  headerTitleEl.title = tEditor('点击直接修改笔记文件名（同步更新 Obsidian）', 'Click to rename file (syncs with Obsidian)')
+}
+syncHeaderTitlePlaceholder()
+
+function showHeaderRenameError(message) {
+  if (!headerErrorEl) return
+  clearTimeout(headerErrorTimer)
+  if (!message) {
+    headerErrorEl.textContent = ''
+    headerErrorEl.classList.add('hidden')
+    return
+  }
+  headerErrorEl.textContent = message
+  headerErrorEl.classList.remove('hidden')
+  headerErrorTimer = setTimeout(() => {
+    headerErrorEl.classList.add('hidden')
+  }, 3200)
+}
+
+function commitHeaderTitleRename() {
+  if (!headerTitleEl) return
+  const draft = (headerTitleEl.textContent || '')
+    .replace(/\r?\n+/g, ' ')
+    .trim()
+
+  if (!draft) {
+    headerTitleEl.textContent = currentNoteTitle
+    return
+  }
+  if (draft === currentNoteTitle) {
+    headerTitleEl.textContent = currentNoteTitle
+    return
+  }
+  clearTimeout(saveTimer)
+  const latestMd = docToMarkdown(editor.state.doc)
+  lastEmittedMarkdown = latestMd
+  postToSwift({ type: 'renameTitle', title: draft, markdown: latestMd })
+}
+
+headerTitleEl?.addEventListener('focus', () => {
+  isEditingHeaderTitle = true
+  showHeaderRenameError('')
+  if (slashMenuState.open) closeSlashMenu({ restoreFocus: false })
+})
+
+headerTitleEl?.addEventListener('compositionstart', () => {
+  headerTitleComposing = true
+})
+
+headerTitleEl?.addEventListener('compositionend', () => {
+  headerTitleComposing = false
+})
+
+headerTitleEl?.addEventListener('paste', (e) => {
+  e.preventDefault()
+  const text = (e.clipboardData?.getData('text/plain') || '').replace(/\r?\n+/g, ' ')
+  document.execCommand('insertText', false, text)
+})
+
+headerTitleEl?.addEventListener('keydown', (e) => {
+  if (headerTitleComposing || e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    e.stopPropagation()
+    isEditingHeaderTitle = false
+    commitHeaderTitleRename()
+    headerTitleEl.blur()
+    editor.commands.focus('start')
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    isEditingHeaderTitle = false
+    headerTitleEl.textContent = currentNoteTitle
+    showHeaderRenameError('')
+    headerTitleEl.blur()
+    editor.commands.focus()
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    e.stopPropagation()
+    isEditingHeaderTitle = false
+    commitHeaderTitleRename()
+    headerTitleEl.blur()
+    editor.commands.focus('start')
+  }
+})
+
+headerTitleEl?.addEventListener('blur', () => {
+  if (!isEditingHeaderTitle) return
+  isEditingHeaderTitle = false
+  commitHeaderTitleRename()
+})
 
 // 可靠拦截普通链接左键单击（兼容聚焦/失焦、任务项内部、Text 节点；拖动选区或按住 Option 时允许编辑不跳转）
 let linkMouseDownPos = null
@@ -1663,22 +3744,379 @@ function syncHeaderTitleFromDoc(doc, resetFold) {
   }
   if (!currentNoteTitle || docStartsWithH1(doc)) {
     if (isPageFolded) setPageFolded(false)
-    headerTitleEl.textContent = ''
+    if (!isEditingHeaderTitle) {
+      headerTitleEl.textContent = ''
+    }
     headerRowEl.classList.add('hidden')
   } else {
-    headerTitleEl.textContent = currentNoteTitle
+    if (!isEditingHeaderTitle) {
+      headerTitleEl.textContent = currentNoteTitle
+    }
     headerRowEl.classList.remove('hidden')
   }
 }
 
+let pendingCalendarJump = null
+let pendingAnchorJump = null
+let loadMarkdownScrollRAF = null
+let calendarHighlightTimer = null
+let anchorDomHighlightTimer = null
+
+function performScrollToAnchor(kind, value) {
+  const cleanVal = String(value || '').trim()
+  if (!cleanVal) return
+
+  if (isPageFolded) {
+    setPageFolded(false)
+  }
+
+  let matchedPos = null
+  let matchedNodeSize = 0
+  const valLower = cleanVal.toLowerCase()
+
+  if (kind === 'heading') {
+    let fuzzyPos = null
+    let fuzzySize = 0
+    editor.state.doc.descendants((node, pos) => {
+      if (matchedPos !== null) return false
+      if (node.type.name !== 'heading') return
+      const headingText = cleanCurrentDocBlockText(node.textContent || '').toLowerCase()
+      if (headingText === valLower) {
+        matchedPos = pos
+        matchedNodeSize = node.nodeSize
+        return false
+      }
+      if (fuzzyPos === null && headingText && (headingText.includes(valLower) || valLower.includes(headingText))) {
+        fuzzyPos = pos
+        fuzzySize = node.nodeSize
+      }
+    })
+    if (matchedPos === null && fuzzyPos !== null) {
+      matchedPos = fuzzyPos
+      matchedNodeSize = fuzzySize
+    }
+  } else if (kind === 'blockId') {
+    const idRegex = new RegExp(`(?:^|\\s)\\^${cleanVal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`, 'i')
+    editor.state.doc.descendants((node, pos) => {
+      if (matchedPos !== null) return false
+      if (node.attrs?.blockId && String(node.attrs.blockId).toLowerCase() === valLower) {
+        matchedPos = pos
+        matchedNodeSize = node.nodeSize
+        return false
+      }
+      if (!node.isTextblock) return
+      const text = node.textContent || ''
+      if (idRegex.test(text)) {
+        matchedPos = pos
+        matchedNodeSize = node.nodeSize
+        return false
+      }
+    })
+  }
+
+  if (matchedPos === null) return
+
+  unfoldHeadingsContainingPos(matchedPos)
+
+  const liveNode = editor.state.doc.nodeAt(matchedPos)
+  const nodeSize = liveNode ? liveNode.nodeSize : matchedNodeSize
+  const highlightFrom = matchedPos
+  const highlightTo = matchedPos + nodeSize
+  const caretPos = Math.min(Math.max(matchedPos + 1, 1), editor.state.doc.content.size)
+
+  try {
+    const tr = editor.state.tr.setSelection(
+      TextSelection.near(editor.state.doc.resolve(caretPos), 1)
+    )
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+  } catch {}
+  editor.commands.focus()
+  flashCalendarJumpNode(highlightFrom, highlightTo)
+
+  requestAnimationFrame(() => {
+    let targetEl = null
+    try {
+      const domPos = editor.view.domAtPos(caretPos)
+      const baseEl = domPos?.node instanceof Element ? domPos.node : domPos?.node?.parentElement
+      if (baseEl) {
+        targetEl = baseEl.closest('.foldable-heading-row, p, h1, h2, h3, h4, h5, h6, li') || baseEl
+      }
+    } catch {}
+
+    if (targetEl) {
+      clearTimeout(anchorDomHighlightTimer)
+      targetEl.classList.remove('anchor-jump-highlight')
+      void targetEl.offsetWidth
+      targetEl.classList.add('anchor-jump-highlight')
+      anchorDomHighlightTimer = setTimeout(() => {
+        targetEl?.classList.remove('anchor-jump-highlight')
+      }, 1700)
+    }
+
+    let rect = targetEl ? targetEl.getBoundingClientRect() : null
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      try {
+        const coords = editor.view.coordsAtPos(caretPos)
+        if (coords) {
+          rect = { top: coords.top, bottom: coords.bottom }
+        }
+      } catch {}
+    }
+
+    if (rect) {
+      const desiredTop = Math.max(88, Math.round(window.innerHeight * 0.28))
+      const nextTop = Math.max(0, getScrollTop() + rect.top - desiredTop)
+      if (scrollViewportEl) {
+        scrollViewportEl.scrollTo({ top: nextTop, behavior: 'smooth' })
+      } else {
+        window.scrollTo({ top: nextTop, behavior: 'smooth' })
+      }
+      requestAnimationFrame(updateScrollEdgeFades)
+    }
+  })
+}
+
+function normalizeTaskMatchText(raw) {
+  return String(raw || '')
+    .replace(/\s*✅\s*\d{4}-\d{2}-\d{2}/g, '')
+    .replace(/\s*(?:➕|📅|⏳)\s*\d{4}-\d{2}-\d{2}/g, '')
+    .replace(/\s*[⏫🔼🔽🔺]\s*/g, ' ')
+    .replace(/\[([^\]]+)\]\([^\)]+\)/g, '$1')
+    .replace(/==([^=\n]+?)==/g, '$1')
+    .replace(/%%[\s\S]+?%%/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    .replace(/~~/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function extractTaskParagraphCleanText(paraNode) {
+  if (!paraNode) return ''
+  let raw = ''
+  paraNode.descendants((child) => {
+    if (child.isText) {
+      raw += child.text || ''
+    } else if (child.type.name === 'linkMention') {
+      raw += child.attrs.title || child.attrs.url || ''
+    } else if (child.type.name === 'wikiLink') {
+      raw += child.attrs.alias || child.attrs.target || ''
+    }
+  })
+  return normalizeTaskMatchText(raw)
+}
+
+function unfoldHeadingsContainingPos(targetPos) {
+  const { state } = editor
+  const doc = state.doc
+  if (targetPos < 0 || targetPos > doc.content.size) return
+
+  const $target = doc.resolve(Math.min(targetPos + 1, doc.content.size))
+  if ($target.depth < 1) return
+  const targetTopPos = $target.before(1)
+
+  // 正向模拟 FoldableHeading 的折叠区间，收集所有遮挡 targetTopPos 的已折叠标题
+  const toUnfold = []
+  let activeFoldLevel = null
+  doc.forEach((child, offset) => {
+    if (offset > targetTopPos) return
+    if (offset === targetTopPos) return
+    if (child.type.name === 'heading') {
+      const lvl = child.attrs.level || 1
+      if (activeFoldLevel !== null && lvl <= activeFoldLevel) {
+        activeFoldLevel = null
+      }
+      if (child.attrs.folded && lvl <= 3) {
+        toUnfold.push({ pos: offset, node: child, level: lvl })
+        if (activeFoldLevel === null || lvl < activeFoldLevel) {
+          activeFoldLevel = lvl
+        }
+      }
+    }
+  })
+
+  if (activeFoldLevel === null || toUnfold.length === 0) return
+
+  // 过滤出确实仍在遮挡 targetTopPos 的标题（在它们之后、targetTopPos 之前没有更高级/同级标题打断）
+  const tr = state.tr
+  let modified = false
+  for (const h of toUnfold) {
+    let closedBeforeTarget = false
+    doc.forEach((child, offset) => {
+      if (offset <= h.pos || offset >= targetTopPos) return
+      if (child.type.name === 'heading' && (child.attrs.level || 1) <= h.level) {
+        closedBeforeTarget = true
+      }
+    })
+    if (!closedBeforeTarget) {
+      tr.setNodeMarkup(h.pos, undefined, { ...h.node.attrs, folded: false })
+      modified = true
+    }
+  }
+  if (modified) {
+    tr.setMeta('headingFoldOnly', true)
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+  }
+}
+
+function flashCalendarJumpNode(from, to) {
+  if (typeof from !== 'number' || typeof to !== 'number' || from >= to) return
+  clearTimeout(calendarHighlightTimer)
+  const clearTr = editor.state.tr
+  clearTr.setMeta(calendarJumpHighlightKey, null)
+  clearTr.setMeta('preserveScroll', true)
+  editor.view.dispatch(clearTr)
+
+  requestAnimationFrame(() => {
+    if (editor.isDestroyed) return
+    if (to > editor.state.doc.content.size) return
+    const setTr = editor.state.tr
+    setTr.setMeta(calendarJumpHighlightKey, { from, to })
+    setTr.setMeta('preserveScroll', true)
+    editor.view.dispatch(setTr)
+
+    calendarHighlightTimer = setTimeout(() => {
+      if (editor.isDestroyed) return
+      const doneTr = editor.state.tr
+      doneTr.setMeta(calendarJumpHighlightKey, null)
+      doneTr.setMeta('preserveScroll', true)
+      editor.view.dispatch(doneTr)
+    }, 1500)
+  })
+}
+
+function performJumpToTask(payload) {
+  if (!payload) return
+  const targetClean = normalizeTaskMatchText(payload.text || '')
+  const targetOrdinal = typeof payload.taskOrdinal === 'number' ? payload.taskOrdinal : null
+  const targetCompleted = typeof payload.isCompleted === 'boolean' ? payload.isCompleted : null
+  const targetCompletedDate = typeof payload.completedDate === 'string' ? payload.completedDate : null
+
+  if (isPageFolded) {
+    setPageFolded(false)
+  }
+
+  const candidates = []
+  let ordinal = 0
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'taskItem') return
+    const firstPara = node.firstChild && node.firstChild.type.name === 'paragraph' ? node.firstChild : null
+    const rawParaText = firstPara ? firstPara.textContent || '' : ''
+    const doneMatch = rawParaText.match(/✅\s*(\d{4}-\d{2}-\d{2})/)
+    candidates.push({
+      pos,
+      node,
+      firstPara,
+      ordinal,
+      checked: Boolean(node.attrs.checked),
+      completedDate: doneMatch ? doneMatch[1] : null,
+      cleanText: extractTaskParagraphCleanText(firstPara),
+    })
+    ordinal += 1
+  })
+
+  if (candidates.length === 0) return
+
+  let pool = []
+  if (targetClean) {
+    pool = candidates.filter((c) => c.cleanText === targetClean)
+    if (pool.length === 0) {
+      pool = candidates.filter(
+        (c) => c.cleanText && (c.cleanText.includes(targetClean) || targetClean.includes(c.cleanText))
+      )
+    }
+  }
+  if (pool.length === 0 && targetOrdinal !== null) {
+    const byOrd = candidates.find((c) => c.ordinal === targetOrdinal)
+    if (byOrd) pool = [byOrd]
+  }
+  if (pool.length === 0) return
+
+  pool.sort((a, b) => {
+    const score = (c) => {
+      let s = 0
+      if (targetCompleted !== null && c.checked === targetCompleted) s += 100
+      if (targetCompletedDate && c.completedDate === targetCompletedDate) s += 50
+      if (targetOrdinal !== null) s -= Math.abs(c.ordinal - targetOrdinal)
+      return s
+    }
+    return score(b) - score(a)
+  })
+
+  const matched = pool[0]
+  unfoldHeadingsContainingPos(matched.pos)
+
+  const liveNode = editor.state.doc.nodeAt(matched.pos)
+  const liveFirstPara = liveNode?.firstChild && liveNode.firstChild.type.name === 'paragraph' ? liveNode.firstChild : null
+  const highlightFrom = liveFirstPara ? matched.pos + 1 : matched.pos
+  const highlightTo = liveFirstPara
+    ? matched.pos + 1 + liveFirstPara.nodeSize
+    : matched.pos + (liveNode ? liveNode.nodeSize : 0)
+  const caretPos = liveFirstPara
+    ? matched.pos + 1 + liveFirstPara.nodeSize - 1
+    : Math.min(matched.pos + 1, editor.state.doc.content.size)
+
+  try {
+    const tr = editor.state.tr.setSelection(
+      TextSelection.near(editor.state.doc.resolve(caretPos), -1)
+    )
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+  } catch {}
+  editor.commands.focus()
+  flashCalendarJumpNode(highlightFrom, highlightTo)
+
+  requestAnimationFrame(() => {
+    let targetEl = null
+    try {
+      const domPos = editor.view.domAtPos(caretPos)
+      const baseEl = domPos?.node instanceof Element ? domPos.node : domPos?.node?.parentElement
+      if (baseEl) {
+        const taskLi = baseEl.closest('ul[data-type="taskList"] > li')
+        targetEl = taskLi?.querySelector(':scope > div > p') || baseEl.closest('p') || taskLi
+      }
+    } catch {}
+    let rect = targetEl ? targetEl.getBoundingClientRect() : null
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      try {
+        const coords = editor.view.coordsAtPos(caretPos)
+        if (coords) {
+          rect = { top: coords.top, bottom: coords.bottom, height: coords.bottom - coords.top }
+        }
+      } catch {}
+    }
+    if (rect) {
+      const desiredTop = Math.max(88, Math.round(window.innerHeight * 0.30))
+      const nextTop = Math.max(0, getScrollTop() + rect.top - desiredTop)
+      if (scrollViewportEl) {
+        scrollViewportEl.scrollTo({ top: nextTop, behavior: 'smooth' })
+      } else {
+        window.scrollTo({ top: nextTop, behavior: 'smooth' })
+      }
+      requestAnimationFrame(updateScrollEdgeFades)
+    }
+  })
+}
+
 window.ObsidianEditor = {
-  loadMarkdown(markdown, noteTitle) {
+  loadMarkdown(markdown, noteTitle, anchorKind, anchorValue) {
+    hideDoneDateTooltip(true)
     isLoadingExternal = true
     window.__obsidianExternalLoading = true
     clearTimeout(saveTimer)
+    cancelAnimationFrame(loadMarkdownScrollRAF)
+    loadMarkdownScrollRAF = null
+    pendingCalendarJump = null
+    pendingAnchorJump = anchorKind && anchorValue ? { kind: String(anchorKind), value: String(anchorValue) } : null
     hideLinkPopover()
     hideCommentPopover()
     hideSelectionCommentPill()
+    if (slashMenuState.open) closeSlashMenu({ restoreFocus: false })
+    if (wikiMentionState.open) closeWikiMentionMenu({ restoreFocus: false })
+    showHeaderRenameError('')
+    isEditingHeaderTitle = false
     try {
       currentNoteTitle = noteTitle || ''
       const html = markdownToHtml(markdown || '')
@@ -1691,9 +4129,21 @@ window.ObsidianEditor = {
         endTr.setMeta('preserveScroll', true)
         editor.view.dispatch(endTr)
       }
-      requestAnimationFrame(() => {
+      loadMarkdownScrollRAF = requestAnimationFrame(() => {
+        loadMarkdownScrollRAF = null
         editorRootEl?.classList.remove('note-entering')
-        setScrollTop(0)
+        if (pendingCalendarJump) {
+          const jumpPayload = pendingCalendarJump
+          pendingCalendarJump = null
+          pendingAnchorJump = null
+          performJumpToTask(jumpPayload)
+        } else if (pendingAnchorJump) {
+          const anchorPayload = pendingAnchorJump
+          pendingAnchorJump = null
+          performScrollToAnchor(anchorPayload.kind, anchorPayload.value)
+        } else {
+          setScrollTop(0)
+        }
         updateScrollEdgeFades()
       })
       lastEmittedMarkdown = docToMarkdown(editor.state.doc)
@@ -1707,15 +4157,146 @@ window.ObsidianEditor = {
     }
   },
 
+  scrollToAnchor(kind, value) {
+    if (!kind || !value) return
+    if (loadMarkdownScrollRAF !== null) {
+      pendingAnchorJump = { kind: String(kind), value: String(value) }
+      return
+    }
+    performScrollToAnchor(String(kind), String(value))
+  },
+
+  receiveWikiNotesSearch(reqId, items) {
+    if (!wikiMentionState.open) return
+    if (reqId !== wikiMentionState.reqId) return
+    const list = Array.isArray(items) ? items : []
+    wikiMentionState.lastNotesCache = list
+    if (wikiMentionState.stage !== 'note') {
+      const matched = list[0] || null
+      if (!matched) {
+        wikiMentionState.items = []
+        renderWikiMentionMenu()
+        return
+      }
+      wikiMentionState.selectedNote = matched
+      if (matched.isCurrent) {
+        wikiMentionState.items = extractCurrentDocTargets(wikiMentionState.stage, wikiMentionState.targetQuery)
+        renderWikiMentionMenu()
+        return
+      }
+      wikiMentionState.reqId += 1
+      postToSwift({
+        type: 'listWikiTargets',
+        reqId: wikiMentionState.reqId,
+        filePath: matched.path,
+        mode: wikiMentionState.stage,
+        query: wikiMentionState.targetQuery,
+      })
+      return
+    }
+    wikiMentionState.items = list
+    let nextIdx = 0
+    if (wikiMentionState.restoreNotePath) {
+      const foundIdx = list.findIndex((n) => n.path === wikiMentionState.restoreNotePath)
+      if (foundIdx >= 0) nextIdx = foundIdx
+      wikiMentionState.restoreNotePath = null
+    }
+    wikiMentionState.selectedIndex = nextIdx
+    renderWikiMentionMenu()
+    updateWikiMentionActiveHighlight()
+  },
+
+  receiveWikiTargets(reqId, filePath, mode, items) {
+    if (!wikiMentionState.open || wikiMentionState.stage !== mode) return
+    if (reqId !== wikiMentionState.reqId) return
+    wikiMentionState.items = Array.isArray(items) ? items : []
+    wikiMentionState.selectedIndex = 0
+    renderWikiMentionMenu()
+  },
+
+  receiveWikiBlockId(reqId, blockId) {
+    const pending = wikiMentionState.pendingBlockInsert
+    if (!pending || pending.reqId !== reqId) return
+    wikiMentionState.pendingBlockInsert = null
+    if (!blockId) {
+      closeWikiMentionMenu({ restoreFocus: true })
+      return
+    }
+    const target = `${pending.notePrefix}#^${blockId}`
+    closeWikiMentionMenu({ restoreFocus: false })
+    commitWikiLinkInsertion({
+      target,
+      alias: pending.alias,
+      range: pending.range,
+      localBlockAppend: null,
+      appendTrailingSpace: Boolean(pending.appendTrailingSpace),
+    })
+  },
+
+  scrollToTop() {
+    pendingCalendarJump = null
+    if (isPageFolded) {
+      setPageFolded(false)
+    }
+    if (scrollViewportEl) {
+      scrollViewportEl.scrollTo({ top: 0, behavior: 'smooth' })
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' })
+    }
+    editor.commands.focus('start')
+    requestAnimationFrame(updateScrollEdgeFades)
+  },
+
+  jumpToTask(payload) {
+    if (!payload) return
+    if (loadMarkdownScrollRAF !== null) {
+      pendingCalendarJump = payload
+      return
+    }
+    performJumpToTask(payload)
+  },
+
   receiveLinkMetadata(meta) {
     if (!meta) return
     deliverLinkMeta(meta)
   },
 
+  setNoteTitle(title) {
+    currentNoteTitle = String(title || '')
+    if (headerTitleEl && !isEditingHeaderTitle) {
+      headerTitleEl.textContent = currentNoteTitle
+    }
+    syncHeaderTitleFromDoc(editor.state.doc, false)
+  },
+
+  notifyRenameResult(success, title, errorMessage) {
+    currentNoteTitle = String(title || currentNoteTitle)
+    if (headerTitleEl && (!isEditingHeaderTitle || !success)) {
+      headerTitleEl.textContent = currentNoteTitle
+    }
+    if (success) {
+      showHeaderRenameError('')
+    } else if (errorMessage) {
+      showHeaderRenameError(String(errorMessage))
+    }
+    syncHeaderTitleFromDoc(editor.state.doc, false)
+  },
+
+  openSlashMenu() {
+    toggleSlashMenuByShortcut()
+  },
+
+  openWikiLinkMenu() {
+    toggleWikiLinkMenuByShortcut()
+  },
+
   setFontScale(scale) {
     const val = Number(scale) || 1
     document.documentElement.style.setProperty('--font-scale', String(val))
-    requestAnimationFrame(updateScrollEdgeFades)
+    requestAnimationFrame(() => {
+      updateScrollEdgeFades()
+      scheduleUpdateCustomCaret(false)
+    })
   },
 
   setHideCompletedTasks(hidden) {
@@ -1787,6 +4368,11 @@ window.ObsidianEditor = {
       el.setAttribute('aria-label', label)
     })
     syncSelectionCommentPillLabel()
+    syncHeaderTitlePlaceholder()
+    if (slashMenuState.open) {
+      slashSearchInputEl.placeholder = tEditor('筛选当前行操作…', 'Filter line actions…')
+      renderSlashMenuList()
+    }
     refreshCodeBlockLocaleLabels()
     const tr = editor.view.state.tr
     tr.setMeta('preserveScroll', true)
@@ -1802,6 +4388,276 @@ window.ObsidianEditor = {
       editor.commands.focus('end')
     } else {
       editor.commands.focus()
+    }
+  },
+
+  setNativeLinkPopoverHover(hovering) {
+    isNativeLinkPopoverHovered = Boolean(hovering)
+    if (isNativeLinkPopoverHovered) {
+      clearTimeout(popoverHideTimer)
+      clearTimeout(popoverAutoDismissTimer)
+      clearTimeout(popoverHoverOpenTimer)
+    } else {
+      scheduleHideLinkPopover(220)
+    }
+  },
+
+  performLinkPopoverAction(action, value) {
+    const ctx = activePopoverCtx
+    if (!ctx) {
+      hideLinkPopover()
+      return
+    }
+    switch (action) {
+      case 'convertMode':
+        convertLinkMode(ctx, String(value || 'url'))
+        break
+      case 'linkStartRename':
+        renderRenameInputInPopover(ctx)
+        break
+      case 'linkCopy':
+        postToSwift({ type: 'copyText', text: ctx.url })
+        hideLinkPopover()
+        break
+      case 'wikiOpenObsidian':
+        postToSwift({
+          type: 'openWikiLink',
+          target: ctx.target,
+          alias: ctx.alias || '',
+          forceObsidian: true,
+          openInNewWindow: false,
+        })
+        hideLinkPopover()
+        break
+      case 'wikiStartRenameAlias':
+        renderWikiLinkAliasEditInPopover(ctx)
+        break
+      case 'wikiStartEditTarget':
+        renderWikiLinkEditInPopover(ctx)
+        break
+      case 'wikiCopy': {
+        const rawWiki = ctx.alias ? `[[${ctx.target}|${ctx.alias}]]` : `[[${ctx.target}]]`
+        postToSwift({ type: 'copyText', text: rawWiki })
+        hideLinkPopover()
+        break
+      }
+      case 'wikiUnlink':
+        unlinkWikiLinkNode(ctx)
+        break
+      case 'wikiDelete':
+        deleteWikiLinkNode(ctx)
+        break
+      case 'submitRename':
+        isRenamingInPopover = false
+        if (activeLinkRenameKind === 'wikiAlias') {
+          updateWikiLinkAlias(ctx, value)
+        } else if (activeLinkRenameKind === 'wikiTarget') {
+          updateWikiLinkTarget(ctx, value)
+        } else {
+          renameLinkTarget(ctx, value)
+        }
+        break
+      case 'cancelRename':
+        isRenamingInPopover = false
+        hideLinkPopover()
+        break
+      default:
+        break
+    }
+  },
+
+  triggerSelectionPillAction(action) {
+    if (!activeSelectionCommentRange) {
+      hideSelectionCommentPill()
+      return
+    }
+    const { from, to } = activeSelectionCommentRange
+    let anchorRect = activeSelectionAnchorRect
+    const domSel = window.getSelection()
+    if (domSel && domSel.rangeCount > 0 && !domSel.isCollapsed) {
+      const r = domSel.getRangeAt(0).getBoundingClientRect()
+      if (r && (r.width > 0 || r.height > 0)) {
+        anchorRect = serializeAnchorRect(r)
+      }
+    }
+    hideSelectionCommentPill()
+    if (action === 'comment') {
+      const existingComment = getCommentMarkAtRange(editor.state.doc, from, to)
+      openCommentPopoverEditor({
+        from,
+        to,
+        comment: existingComment || '',
+        isEdit: Boolean(existingComment),
+        rect: anchorRect,
+      })
+    } else if (action === 'wikilink') {
+      const selectedText = editor.state.doc.textBetween(from, to, ' ').trim()
+      if (!selectedText) return
+      openWikiMentionForSelection({
+        from,
+        to,
+        alias: selectedText,
+        rect: anchorRect,
+      })
+    }
+  },
+
+  setNativeCommentPopoverHover(hovering) {
+    isNativeCommentPopoverHovered = Boolean(hovering)
+    if (isNativeCommentPopoverHovered) {
+      clearTimeout(commentHideTimer)
+    } else {
+      scheduleHideCommentPopover(220)
+    }
+  },
+
+  performCommentPopoverAction(action, text) {
+    const ctx = activeCommentCtx
+    if (!ctx && action !== 'close') {
+      hideCommentPopover()
+      return
+    }
+    switch (action) {
+      case 'startEdit':
+        openCommentPopoverEditor({ ...ctx, isEdit: true })
+        break
+      case 'save':
+        saveCommentChange(ctx, text)
+        break
+      case 'delete':
+        deleteCommentAt(ctx)
+        break
+      case 'close':
+        hideCommentPopover()
+        break
+      default:
+        break
+    }
+  },
+
+  updateWikiMentionSearch(text) {
+    if (!wikiMentionState.open || wikiMentionState.mode !== 'selection') return
+    wikiSearchInputEl.value = String(text || '')
+    handleWikiSearchInputChange()
+  },
+
+  performWikiMentionAction(action, index) {
+    if (!wikiMentionState.open) return
+    const count = wikiMentionState.items.length
+    switch (action) {
+      case 'moveUp':
+        if (count > 0) {
+          wikiMentionState.selectedIndex = (wikiMentionState.selectedIndex - 1 + count) % count
+          wikiSelectionScrollToken += 1
+          updateWikiMentionActiveHighlight()
+        }
+        break
+      case 'moveDown':
+        if (count > 0) {
+          wikiMentionState.selectedIndex = (wikiMentionState.selectedIndex + 1) % count
+          wikiSelectionScrollToken += 1
+          updateWikiMentionActiveHighlight()
+        }
+        break
+      case 'hoverIndex':
+        if (index >= 0 && index < count && wikiMentionState.selectedIndex !== index) {
+          wikiMentionState.selectedIndex = index
+          updateWikiMentionActiveHighlight()
+        }
+        break
+      case 'selectIndex':
+        if (index >= 0 && index < count) {
+          selectWikiMentionItem(wikiMentionState.items[index])
+        }
+        break
+      case 'confirmSelected':
+        if (count > 0) {
+          selectWikiMentionItem(wikiMentionState.items[wikiMentionState.selectedIndex])
+        } else {
+          closeWikiMentionMenu({ restoreFocus: true })
+        }
+        break
+      case 'advanceForward':
+        advanceWikiStageForward()
+        break
+      case 'stepBackward':
+        stepWikiStageBackward()
+        break
+      case 'enterHeading':
+        if (wikiMentionState.stage === 'note' && count > 0) {
+          const activeItem = wikiMentionState.items[wikiMentionState.selectedIndex] || wikiMentionState.items[0]
+          if (activeItem) enterWikiSubStage('heading', activeItem)
+        }
+        break
+      case 'enterBlock':
+        if (wikiMentionState.stage === 'note' && count > 0) {
+          const activeItem = wikiMentionState.items[wikiMentionState.selectedIndex] || wikiMentionState.items[0]
+          if (activeItem) enterWikiSubStage('block', activeItem)
+        } else if (wikiMentionState.stage === 'heading') {
+          enterWikiSubStage('block', wikiMentionState.selectedNote)
+        }
+        break
+      case 'returnNotes':
+        returnToWikiNoteStage()
+        break
+      case 'closeRestoreFocus':
+        closeWikiMentionMenu({ restoreFocus: true })
+        break
+      default:
+        break
+    }
+  },
+
+  updateSlashMenuSearch(text) {
+    if (!slashMenuState.open || slashMenuState.mode !== 'shortcut') return
+    slashMenuState.query = String(text || '')
+    slashMenuState.selectedIndex = 0
+    slashSelectionScrollToken += 1
+    renderSlashMenuList()
+  },
+
+  performSlashMenuAction(action, index) {
+    if (!slashMenuState.open) return
+    const items = slashMenuState.filteredItems || []
+    const count = items.length
+    switch (action) {
+      case 'moveUp':
+        if (count > 0) {
+          slashMenuState.selectedIndex = (slashMenuState.selectedIndex - 1 + count) % count
+          slashSelectionScrollToken += 1
+          updateSlashActiveHighlight()
+        }
+        break
+      case 'moveDown':
+        if (count > 0) {
+          slashMenuState.selectedIndex = (slashMenuState.selectedIndex + 1) % count
+          slashSelectionScrollToken += 1
+          updateSlashActiveHighlight()
+        }
+        break
+      case 'hoverIndex':
+        if (index >= 0 && index < count && slashMenuState.selectedIndex !== index) {
+          slashMenuState.selectedIndex = index
+          updateSlashActiveHighlight()
+        }
+        break
+      case 'selectIndex':
+        if (index >= 0 && index < count) {
+          executeSlashCommand(items[index])
+        }
+        break
+      case 'confirmSelected':
+        if (count > 0) {
+          executeSlashCommand(items[slashMenuState.selectedIndex])
+        } else {
+          closeSlashMenu({ restoreFocus: true })
+        }
+        break
+      case 'closeRestoreFocus':
+        closeSlashMenu({ restoreFocus: true })
+        break
+      default:
+        break
     }
   },
 
@@ -1880,5 +4736,200 @@ window.ObsidianEditor = {
     }
   },
 }
+
+// MARK: - 自定义 macOS 风格粗圆角蓝色输入光标（更舒适的字距、精致高度与 2.2px 粗圆角）
+
+const customCaretEl = document.createElement('div')
+customCaretEl.id = 'custom-editor-caret'
+customCaretEl.setAttribute('aria-hidden', 'true')
+editorRootEl?.appendChild(customCaretEl)
+
+let isEditorComposing = false
+let customCaretRAF = null
+let customCaretBlinkTimer = null
+let customCaretLastPos = null
+
+function hideCustomCaret() {
+  clearTimeout(customCaretBlinkTimer)
+  customCaretEl.classList.remove('is-visible', 'is-solid')
+  editor?.view?.dom?.classList.remove('has-custom-caret')
+}
+
+function getStyleElementAtCaret(pos) {
+  try {
+    const domPos = editor.view.domAtPos(pos)
+    let el = domPos?.node instanceof Element ? domPos.node : domPos?.node?.parentElement
+    while (el && el !== editorRootEl) {
+      if (el.classList?.contains('obsidian-done-source') || el.classList?.contains('obsidian-done-dot')) {
+        el = el.parentElement
+        continue
+      }
+      const fs = parseFloat(window.getComputedStyle(el).fontSize)
+      if (Number.isFinite(fs) && fs >= 8) {
+        return el
+      }
+      el = el.parentElement
+    }
+  } catch {}
+  return editor?.view?.dom || document.body
+}
+
+function isCaretRightAfterDoneDot(selection) {
+  try {
+    const { $from } = selection
+    const textBefore = $from.parent.textBetween(0, $from.parentOffset, '\uFFFC', '\uFFFC')
+    return /✅\s*\d{4}-\d{2}-\d{2}$/.test(textBefore)
+  } catch {
+    return false
+  }
+}
+
+function updateCustomCaretNow(resetBlink = false) {
+  if (!editor || editor.isDestroyed || !editorRootEl) {
+    hideCustomCaret()
+    return
+  }
+
+  const pmDom = editor.view?.dom
+  const { selection } = editor.state
+  if (
+    !pmDom ||
+    !editor.isFocused ||
+    !document.hasFocus() ||
+    isPageFolded ||
+    isEditorComposing ||
+    document.activeElement !== pmDom ||
+    !selection ||
+    !selection.empty ||
+    selection.node
+  ) {
+    hideCustomCaret()
+    return
+  }
+
+  const head = selection.head
+  const $from = selection.$from
+  const afterDoneDot = isCaretRightAfterDoneDot(selection)
+
+  // 1. 优先读取原生选区 Range 的精确像素框；在空行/小绿点后等返回全 0 场景下回退 coordsAtPos
+  let rawRect = null
+  const domSel = window.getSelection()
+  if (domSel && domSel.rangeCount > 0 && domSel.isCollapsed) {
+    try {
+      const range = domSel.getRangeAt(0)
+      if (pmDom.contains(range.startContainer)) {
+        const r = range.getBoundingClientRect()
+        if (r && r.height > 4 && (r.left > 0 || r.top > 0)) {
+          rawRect = { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+        }
+      }
+    } catch {}
+  }
+
+  if (!rawRect) {
+    try {
+      const side = head > $from.start() ? -1 : 1
+      const c = editor.view.coordsAtPos(head, side)
+      if (c && Number.isFinite(c.left) && Number.isFinite(c.top) && c.bottom > c.top) {
+        rawRect = { left: c.left, right: c.right, top: c.top, bottom: c.bottom }
+      }
+    } catch {}
+  }
+
+  if (!rawRect) {
+    hideCustomCaret()
+    return
+  }
+
+  const styleEl = getStyleElementAtCaret(head)
+  const computed = window.getComputedStyle(styleEl)
+  const fontSize = parseFloat(computed.fontSize) || 16.2
+
+  // 精致高度：贴合字形高度（约 1.06x fontSize），避免上下过长顶到上一行字母底部
+  const caretHeight = Math.max(12, Math.round(fontSize * 1.06 * 2) / 2)
+
+  // 判断当前是否位于文本块/软折行行首，决定与前字的舒适呼吸间距
+  let isAtVisualLineStart = $from.parentOffset === 0
+  if (!isAtVisualLineStart) {
+    try {
+      const blockEl = styleEl.closest('p, h1, h2, h3, h4, pre, td, th, li')
+      if (blockEl) {
+        const blockRect = blockEl.getBoundingClientRect()
+        if (Math.abs(rawRect.left - blockRect.left) < 2) {
+          isAtVisualLineStart = true
+        }
+      }
+    } catch {}
+  }
+
+  const isAtBlockEnd = $from.parentOffset === $from.parent.content.size
+  let xOffset = 0
+  if (isAtVisualLineStart) {
+    xOffset = 0
+  } else if (afterDoneDot) {
+    // 小绿点自身右侧已预留 3px 呼吸空间，微调即可
+    xOffset = 0.5
+  } else if (isAtBlockEnd) {
+    // 行尾与前一个字拉开 2px 呼吸感，视觉干净不粘连
+    xOffset = 2
+  } else {
+    // 字间仅微偏 0.5px，既不贴左字也不压右字
+    xOffset = 0.5
+  }
+
+  const rootRect = editorRootEl.getBoundingClientRect()
+  const midY = (rawRect.top + rawRect.bottom) / 2
+  const x = Math.round((rawRect.left - rootRect.left + xOffset) * 2) / 2
+  const y = Math.round((midY - caretHeight / 2 - rootRect.top) * 2) / 2
+
+  customCaretEl.style.height = `${caretHeight}px`
+  customCaretEl.style.transform = `translate3d(${x}px, ${y}px, 0)`
+
+  pmDom.classList.add('has-custom-caret')
+  customCaretEl.classList.add('is-visible')
+
+  if (resetBlink || customCaretLastPos !== head) {
+    customCaretLastPos = head
+    customCaretEl.classList.add('is-solid')
+    clearTimeout(customCaretBlinkTimer)
+    customCaretBlinkTimer = setTimeout(() => {
+      customCaretEl.classList.remove('is-solid')
+    }, 480)
+  }
+}
+
+function scheduleUpdateCustomCaret(resetBlink = false) {
+  cancelAnimationFrame(customCaretRAF)
+  customCaretRAF = requestAnimationFrame(() => {
+    customCaretRAF = null
+    updateCustomCaretNow(resetBlink)
+  })
+}
+
+editor.on('selectionUpdate', () => scheduleUpdateCustomCaret(true))
+editor.on('update', () => scheduleUpdateCustomCaret(true))
+editor.on('transaction', () => scheduleUpdateCustomCaret(false))
+editor.on('focus', () => scheduleUpdateCustomCaret(true))
+editor.on('blur', () => hideCustomCaret())
+
+editor.view?.dom?.addEventListener('compositionstart', () => {
+  isEditorComposing = true
+  hideCustomCaret()
+})
+editor.view?.dom?.addEventListener('compositionend', () => {
+  isEditorComposing = false
+  scheduleUpdateCustomCaret(true)
+})
+editor.view?.dom?.addEventListener('mouseup', () => scheduleUpdateCustomCaret(true))
+editor.view?.dom?.addEventListener('keyup', () => scheduleUpdateCustomCaret(true))
+
+document.addEventListener('selectionchange', () => {
+  if (editor.isFocused) {
+    scheduleUpdateCustomCaret(false)
+  }
+})
+window.addEventListener('focus', () => scheduleUpdateCustomCaret(true))
+window.addEventListener('blur', () => hideCustomCaret())
+window.addEventListener('resize', () => scheduleUpdateCustomCaret(false))
 
 postToSwift({ type: 'ready' })

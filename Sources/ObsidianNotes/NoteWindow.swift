@@ -55,6 +55,18 @@ final class ObsidianNoteWindow: NSWindow {
             if flags == [.command, .shift] && keyCode == kVK_ANSI_D {
                 if shortcutHandler?(.copyPath) == true { return true }
             }
+            if flags == .command && keyCode == kVK_ANSI_Slash {
+                if shortcutHandler?(.toggleSlashMenu) == true { return true }
+            }
+            if flags == .command && keyCode == kVK_ANSI_L {
+                if shortcutHandler?(.toggleWikiLinkMenu) == true { return true }
+            }
+            if flags == .command && keyCode == kVK_ANSI_LeftBracket {
+                if shortcutHandler?(.navigateBack) == true { return true }
+            }
+            if flags == .command && keyCode == kVK_ANSI_RightBracket {
+                if shortcutHandler?(.navigateForward) == true { return true }
+            }
             if flags.isEmpty && keyCode == kVK_Escape {
                 if shortcutHandler?(.escape) == true { return true }
             }

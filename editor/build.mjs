@@ -36,7 +36,8 @@ const html = `<!doctype html>
       <button id="note-header-fold-btn" type="button" class="heading-fold-btn" title="折叠 / 展开全部内容">
         <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><path d="M2 3.2L10 3.2L6 9.2Z"/></svg>
       </button>
-      <div id="note-header-title"></div>
+      <div id="note-header-title" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="笔记标题"></div>
+      <div id="note-header-error" class="note-header-error hidden"></div>
     </div>
     <div id="editor-root"></div>
   </div>

@@ -80,6 +80,18 @@ final class FileSyncManager: ObservableObject {
         handleExternalFileEvent(url: url)
     }
 
+    /// 文件在原地重命名后更新绑定路径与监听，不触发整页重载以免打断编辑与光标
+    func rebindURLAfterRename(_ newURL: URL) {
+        stopWatching()
+        currentURL = newURL
+        fileMissing = false
+        saveFailed = false
+        pendingFailedBody = nil
+        lastWriteTimestamp = Date()
+        syncHint = "已同步"
+        startWatching(url: newURL)
+    }
+
     func stopWatching() {
         pendingRewatchWorkItem?.cancel()
         pendingRewatchWorkItem = nil

@@ -3,42 +3,206 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
 
+struct DoneDateTooltipState: Equatable {
+    var visible: Bool = false
+    var date: String = ""
+    var anchorX: CGFloat = 0
+    var anchorY: CGFloat = 0
+}
+
+struct EditorAnchorRect: Equatable {
+    var left: CGFloat = 0
+    var right: CGFloat = 0
+    var top: CGFloat = 0
+    var bottom: CGFloat = 0
+
+    var midX: CGFloat { (left + right) * 0.5 }
+    var midY: CGFloat { (top + bottom) * 0.5 }
+
+    static func from(dict: [String: Any]?) -> EditorAnchorRect {
+        guard let dict else { return EditorAnchorRect() }
+        return EditorAnchorRect(
+            left: CGFloat((dict["left"] as? Double) ?? 0),
+            right: CGFloat((dict["right"] as? Double) ?? 0),
+            top: CGFloat((dict["top"] as? Double) ?? 0),
+            bottom: CGFloat((dict["bottom"] as? Double) ?? 0)
+        )
+    }
+}
+
+struct LinkPopoverState: Equatable {
+    var visible: Bool = false
+    /// "external" | "wikilink" | "rename"
+    var kind: String = "external"
+    /// "url" | "mention" | "bookmark" | "wikilink"
+    var activeMode: String = "url"
+    var isFromPaste: Bool = false
+    var renameInitialValue: String = ""
+    var renamePlaceholder: String = ""
+    /// "link" | "wikiAlias" | "wikiTarget"
+    var renameKind: String = "link"
+    var anchor: EditorAnchorRect = EditorAnchorRect()
+    var preferBelow: Bool = false
+    var sessionToken: Int = 0
+}
+
+struct SelectionPillState: Equatable {
+    var visible: Bool = false
+    var anchor: EditorAnchorRect = EditorAnchorRect()
+}
+
+struct CommentPopoverState: Equatable {
+    var visible: Bool = false
+    var isEditing: Bool = false
+    var isEditExisting: Bool = false
+    var comment: String = ""
+    var anchor: EditorAnchorRect = EditorAnchorRect()
+    var sessionToken: Int = 0
+}
+
+struct WikiMentionMenuItem: Equatable, Identifiable {
+    let id: Int
+    let title: String
+    let subtitle: String
+    /// "note" | "heading" | "block"
+    let iconKind: String
+    let badgeText: String
+}
+
+struct WikiMentionMenuState: Equatable {
+    var visible: Bool = false
+    /// "mention" | "selection"
+    var mode: String = "mention"
+    /// "note" | "heading" | "block"
+    var stage: String = "note"
+    var showSearchInput: Bool = false
+    var searchText: String = ""
+    var searchSyncToken: Int = 0
+    var contextTitle: String = ""
+    var items: [WikiMentionMenuItem] = []
+    var selectedIndex: Int = 0
+    var scrollSelectionToken: Int = 0
+    var emptyText: String = ""
+    var anchor: EditorAnchorRect = EditorAnchorRect()
+}
+
+struct SlashMenuItem: Equatable, Identifiable {
+    let id: Int
+    let commandId: String
+    let group: String
+    let groupTitle: String
+    let iconText: String
+    let label: String
+    let hint: String
+    let isDanger: Bool
+}
+
+struct SlashMenuState: Equatable {
+    var visible: Bool = false
+    /// "slash" | "shortcut"
+    var mode: String = "slash"
+    var showSearchInput: Bool = false
+    var searchText: String = ""
+    var searchSyncToken: Int = 0
+    var items: [SlashMenuItem] = []
+    var selectedIndex: Int = 0
+    var scrollSelectionToken: Int = 0
+    var emptyText: String = ""
+    var anchor: EditorAnchorRect = EditorAnchorRect()
+}
+
 @MainActor
 final class WebEditorController: ObservableObject {
     @Published var selectionState = EditorSelectionState()
     @Published var isReady = false
     @Published var wordCount: Int = 0
     @Published var charCount: Int = 0
+    @Published var doneDateTooltip = DoneDateTooltipState()
+    @Published var linkPopover = LinkPopoverState()
+    @Published var selectionPill = SelectionPillState()
+    @Published var commentPopover = CommentPopoverState()
+    @Published var wikiMentionMenu = WikiMentionMenuState()
+    @Published var slashMenu = SlashMenuState()
 
     fileprivate weak var webView: WKWebView?
     var currentWebView: WKWebView? { webView }
-    private var pendingMarkdown: (String, String?)?
+    private var pendingMarkdown: (String, String?, NoteAnchor?)?
     private var lastLoadedContent: (String, String?)?
+    private var pendingAnchor: NoteAnchor?
     private var pendingFontScale: Double?
     private var lastFontScale: Double = 1.0
     private var pendingHideCompleted: Bool?
     private var lastHideCompleted: Bool = false
+    private var pendingTaskJump: [String: Any]?
 
     /// 当前正在编辑笔记所在的基准目录（用于解析 Obsidian 相对路径图片）
     var baseDirectoryProvider: (() -> URL?)?
 
     var onContentChanged: ((String) -> Void)?
     var onOpenLink: ((URL) -> Void)?
-    var onOpenWikiLink: ((String, Bool) -> Void)?
+    var onOpenWikiLink: ((String, Bool, Bool) -> Void)?
     var onToggleCommandPalette: (() -> Void)?
     var onQuickLookImage: ((String) -> Void)?
     var onCopyText: ((String) -> Void)?
     var onPasteImageBase64: ((String, String) -> Void)?
     var onFetchLinkMetadata: ((String) -> Void)?
+    var onRenameTitle: ((String, String?) -> Void)?
+    var onRequestPickImage: (() -> Void)?
+    var onSearchWikiNotes: ((Int, String) -> Void)?
+    var onListWikiTargets: ((Int, String, String, String) -> Void)?
+    var onEnsureWikiBlockId: ((Int, String, Int) -> Void)?
+    var onCleanupOrphanBlockId: ((String, String, String?) -> Void)?
 
-    func loadMarkdown(_ markdown: String, title: String? = nil) {
+    func loadMarkdown(_ markdown: String, title: String? = nil, anchor: NoteAnchor? = nil) {
+        dismissAllNativeEditorPopovers()
         lastLoadedContent = (markdown, title)
         if !isReady || webView == nil {
-            pendingMarkdown = (markdown, title)
+            pendingMarkdown = (markdown, title, anchor)
+            if let anchor { pendingAnchor = anchor }
             return
         }
         pendingMarkdown = nil
-        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.loadMarkdown", args: [markdown, title ?? ""])
+        pendingAnchor = nil
+        callJS(
+            function: "window.ObsidianEditor && window.ObsidianEditor.loadMarkdown",
+            args: [markdown, title ?? "", anchor?.kindString ?? "", anchor?.valueString ?? ""]
+        )
+    }
+
+    func scrollToAnchor(_ anchor: NoteAnchor) {
+        if !isReady || webView == nil {
+            pendingAnchor = anchor
+            return
+        }
+        pendingAnchor = nil
+        callJS(
+            function: "window.ObsidianEditor && window.ObsidianEditor.scrollToAnchor",
+            args: [anchor.kindString, anchor.valueString]
+        )
+    }
+
+    func deliverWikiNotesSearch(reqId: Int, items: [[String: Any]]) {
+        guard isReady else { return }
+        callJS(
+            function: "window.ObsidianEditor && window.ObsidianEditor.receiveWikiNotesSearch",
+            args: [reqId, items]
+        )
+    }
+
+    func deliverWikiTargets(reqId: Int, filePath: String, mode: String, items: [[String: Any]]) {
+        guard isReady else { return }
+        callJS(
+            function: "window.ObsidianEditor && window.ObsidianEditor.receiveWikiTargets",
+            args: [reqId, filePath, mode, items]
+        )
+    }
+
+    func deliverWikiBlockId(reqId: Int, blockId: String?) {
+        guard isReady else { return }
+        callJS(
+            function: "window.ObsidianEditor && window.ObsidianEditor.receiveWikiBlockId",
+            args: [reqId, blockId ?? ""]
+        )
     }
 
     func setFontScale(_ scale: Double) {
@@ -71,6 +235,60 @@ final class WebEditorController: ObservableObject {
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.receiveLinkMetadata", args: [metadata])
     }
 
+    func setNoteTitle(_ title: String) {
+        if let existing = lastLoadedContent {
+            lastLoadedContent = (existing.0, title)
+        }
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setNoteTitle", args: [title])
+    }
+
+    func notifyRenameResult(success: Bool, title: String, errorMessage: String?) {
+        if success, let existing = lastLoadedContent {
+            lastLoadedContent = (existing.0, title)
+        }
+        guard isReady else { return }
+        callJS(
+            function: "window.ObsidianEditor && window.ObsidianEditor.notifyRenameResult",
+            args: [success, title, errorMessage ?? ""]
+        )
+    }
+
+    func openSlashMenu() {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.openSlashMenu", args: [])
+    }
+
+    func openWikiLinkMenu() {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.openWikiLinkMenu", args: [])
+    }
+
+    func scrollToTop() {
+        pendingTaskJump = nil
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.scrollToTop", args: [])
+    }
+
+    func jumpToTask(text: String, taskOrdinal: Int?, isCompleted: Bool, completedDate: String?) {
+        var payload: [String: Any] = [
+            "text": text,
+            "isCompleted": isCompleted
+        ]
+        if let taskOrdinal {
+            payload["taskOrdinal"] = taskOrdinal
+        }
+        if let completedDate {
+            payload["completedDate"] = completedDate
+        }
+        if !isReady || webView == nil {
+            pendingTaskJump = payload
+            return
+        }
+        pendingTaskJump = nil
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.jumpToTask", args: [payload])
+    }
+
     func copyMarkdownToPasteboard() {
         guard isReady else { return }
         webView?.evaluateJavaScript("window.ObsidianEditor ? window.ObsidianEditor.getMarkdown() : ''") { result, _ in
@@ -93,11 +311,70 @@ final class WebEditorController: ObservableObject {
 
     func focus(toEnd: Bool = false) {
         guard isReady else { return }
+        if let webView {
+            webView.window?.makeFirstResponder(webView)
+        }
         if toEnd {
             webView?.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.focus('end')", completionHandler: nil)
         } else {
             webView?.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.focus()", completionHandler: nil)
         }
+    }
+
+    func dismissAllNativeEditorPopovers() {
+        if doneDateTooltip.visible { doneDateTooltip.visible = false }
+        if linkPopover.visible { linkPopover.visible = false }
+        if selectionPill.visible { selectionPill.visible = false }
+        if commentPopover.visible { commentPopover.visible = false }
+        if wikiMentionMenu.visible { wikiMentionMenu.visible = false }
+        if slashMenu.visible { slashMenu.visible = false }
+    }
+
+    // MARK: - 原生 Liquid Glass 浮层回调 JS
+
+    func setNativeLinkPopoverHover(_ hovering: Bool) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setNativeLinkPopoverHover", args: [hovering])
+    }
+
+    func performLinkPopoverAction(_ action: String, value: String = "") {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.performLinkPopoverAction", args: [action, value])
+    }
+
+    func triggerSelectionPillAction(_ action: String) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.triggerSelectionPillAction", args: [action])
+    }
+
+    func setNativeCommentPopoverHover(_ hovering: Bool) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setNativeCommentPopoverHover", args: [hovering])
+    }
+
+    func performCommentPopoverAction(_ action: String, text: String = "") {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.performCommentPopoverAction", args: [action, text])
+    }
+
+    func updateWikiMentionSearch(_ text: String) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.updateWikiMentionSearch", args: [text])
+    }
+
+    func performWikiMentionAction(_ action: String, index: Int = -1) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.performWikiMentionAction", args: [action, index])
+    }
+
+    func updateSlashMenuSearch(_ text: String) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.updateSlashMenuSearch", args: [text])
+    }
+
+    func performSlashMenuAction(_ action: String, index: Int = -1) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.performSlashMenuAction", args: [action, index])
     }
 
     fileprivate func handleReady() {
@@ -109,9 +386,22 @@ final class WebEditorController: ObservableObject {
         let hideToApply = pendingHideCompleted ?? lastHideCompleted
         pendingHideCompleted = nil
         setHideCompletedTasks(hideToApply)
-        if let content = pendingMarkdown ?? lastLoadedContent {
+        if let pending = pendingMarkdown {
             pendingMarkdown = nil
-            loadMarkdown(content.0, title: content.1)
+            let anchor = pending.2 ?? pendingAnchor
+            pendingAnchor = nil
+            loadMarkdown(pending.0, title: pending.1, anchor: anchor)
+        } else if let content = lastLoadedContent {
+            let anchor = pendingAnchor
+            pendingAnchor = nil
+            loadMarkdown(content.0, title: content.1, anchor: anchor)
+        } else if let anchor = pendingAnchor {
+            pendingAnchor = nil
+            scrollToAnchor(anchor)
+        }
+        if let jumpPayload = pendingTaskJump {
+            pendingTaskJump = nil
+            callJS(function: "window.ObsidianEditor && window.ObsidianEditor.jumpToTask", args: [jumpPayload])
         }
     }
 
@@ -365,6 +655,7 @@ struct WebEditorView: NSViewRepresentable {
             if controller.webView === webView {
                 controller.isReady = false
                 controller.webView = nil
+                controller.dismissAllNativeEditorPopovers()
             }
         }
 
@@ -400,7 +691,8 @@ struct WebEditorView: NSViewRepresentable {
                 case "openWikiLink":
                     if let target = body["target"] as? String, !target.isEmpty {
                         let forceObsidian = body["forceObsidian"] as? Bool ?? false
-                        self.controller.onOpenWikiLink?(target, forceObsidian)
+                        let openInNewWindow = body["openInNewWindow"] as? Bool ?? false
+                        self.controller.onOpenWikiLink?(target, forceObsidian, openInNewWindow)
                     }
                 case "toggleCommandPalette":
                     self.controller.onToggleCommandPalette?()
@@ -427,6 +719,155 @@ struct WebEditorView: NSViewRepresentable {
                 case "fetchLinkMetadata":
                     if let urlStr = body["url"] as? String, !urlStr.isEmpty {
                         self.controller.onFetchLinkMetadata?(urlStr)
+                    }
+                case "renameTitle":
+                    if let newTitle = body["title"] as? String {
+                        let md = body["markdown"] as? String
+                        self.controller.onRenameTitle?(newTitle, md)
+                    }
+                case "pickImage":
+                    self.controller.onRequestPickImage?()
+                case "searchWikiNotes":
+                    let reqId = body["reqId"] as? Int ?? 0
+                    let query = body["query"] as? String ?? ""
+                    self.controller.onSearchWikiNotes?(reqId, query)
+                case "listWikiTargets":
+                    let reqId = body["reqId"] as? Int ?? 0
+                    let filePath = body["filePath"] as? String ?? ""
+                    let mode = body["mode"] as? String ?? "heading"
+                    let query = body["query"] as? String ?? ""
+                    self.controller.onListWikiTargets?(reqId, filePath, mode, query)
+                case "ensureWikiBlockId":
+                    let reqId = body["reqId"] as? Int ?? 0
+                    let filePath = body["filePath"] as? String ?? ""
+                    let lineIndex = body["lineIndex"] as? Int ?? -1
+                    self.controller.onEnsureWikiBlockId?(reqId, filePath, lineIndex)
+                case "cleanupOrphanBlockId":
+                    let targetNote = body["targetNote"] as? String ?? ""
+                    let blockId = body["blockId"] as? String ?? ""
+                    let md = body["markdown"] as? String
+                    if !targetNote.isEmpty && !blockId.isEmpty {
+                        self.controller.onCleanupOrphanBlockId?(targetNote, blockId, md)
+                    }
+                case "doneDateTooltip":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible,
+                       let date = body["date"] as? String, !date.isEmpty,
+                       let x = body["x"] as? Double,
+                       let y = body["y"] as? Double {
+                        self.controller.doneDateTooltip = DoneDateTooltipState(
+                            visible: true,
+                            date: date,
+                            anchorX: CGFloat(x),
+                            anchorY: CGFloat(y)
+                        )
+                    } else if self.controller.doneDateTooltip.visible {
+                        self.controller.doneDateTooltip.visible = false
+                    }
+                case "linkPopover":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible {
+                        let nextToken = (body["sessionToken"] as? Int) ?? self.controller.linkPopover.sessionToken
+                        self.controller.linkPopover = LinkPopoverState(
+                            visible: true,
+                            kind: body["kind"] as? String ?? "external",
+                            activeMode: body["activeMode"] as? String ?? "url",
+                            isFromPaste: body["isFromPaste"] as? Bool ?? false,
+                            renameInitialValue: body["renameInitialValue"] as? String ?? "",
+                            renamePlaceholder: body["renamePlaceholder"] as? String ?? "",
+                            renameKind: body["renameKind"] as? String ?? "link",
+                            anchor: EditorAnchorRect.from(dict: body["anchor"] as? [String: Any]),
+                            preferBelow: body["preferBelow"] as? Bool ?? false,
+                            sessionToken: nextToken
+                        )
+                    } else if self.controller.linkPopover.visible {
+                        self.controller.linkPopover.visible = false
+                    }
+                case "selectionPill":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible {
+                        self.controller.selectionPill = SelectionPillState(
+                            visible: true,
+                            anchor: EditorAnchorRect.from(dict: body["anchor"] as? [String: Any])
+                        )
+                    } else if self.controller.selectionPill.visible {
+                        self.controller.selectionPill.visible = false
+                    }
+                case "commentPopover":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible {
+                        let nextToken = (body["sessionToken"] as? Int) ?? self.controller.commentPopover.sessionToken
+                        self.controller.commentPopover = CommentPopoverState(
+                            visible: true,
+                            isEditing: body["isEditing"] as? Bool ?? false,
+                            isEditExisting: body["isEditExisting"] as? Bool ?? false,
+                            comment: body["comment"] as? String ?? "",
+                            anchor: EditorAnchorRect.from(dict: body["anchor"] as? [String: Any]),
+                            sessionToken: nextToken
+                        )
+                    } else if self.controller.commentPopover.visible {
+                        self.controller.commentPopover.visible = false
+                    }
+                case "wikiMentionMenu":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible {
+                        let rawItems = body["items"] as? [[String: Any]] ?? []
+                        let mappedItems = rawItems.enumerated().map { idx, item in
+                            WikiMentionMenuItem(
+                                id: idx,
+                                title: item["title"] as? String ?? "",
+                                subtitle: item["subtitle"] as? String ?? "",
+                                iconKind: item["iconKind"] as? String ?? "note",
+                                badgeText: item["badgeText"] as? String ?? ""
+                            )
+                        }
+                        self.controller.wikiMentionMenu = WikiMentionMenuState(
+                            visible: true,
+                            mode: body["mode"] as? String ?? "mention",
+                            stage: body["stage"] as? String ?? "note",
+                            showSearchInput: body["showSearchInput"] as? Bool ?? false,
+                            searchText: body["searchText"] as? String ?? "",
+                            searchSyncToken: body["searchSyncToken"] as? Int ?? 0,
+                            contextTitle: body["contextTitle"] as? String ?? "",
+                            items: mappedItems,
+                            selectedIndex: body["selectedIndex"] as? Int ?? 0,
+                            scrollSelectionToken: body["scrollSelectionToken"] as? Int ?? 0,
+                            emptyText: body["emptyText"] as? String ?? "",
+                            anchor: EditorAnchorRect.from(dict: body["anchor"] as? [String: Any])
+                        )
+                    } else if self.controller.wikiMentionMenu.visible {
+                        self.controller.wikiMentionMenu.visible = false
+                    }
+                case "slashMenu":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible {
+                        let rawItems = body["items"] as? [[String: Any]] ?? []
+                        let mappedItems = rawItems.enumerated().map { idx, item in
+                            SlashMenuItem(
+                                id: idx,
+                                commandId: item["commandId"] as? String ?? "",
+                                group: item["group"] as? String ?? "",
+                                groupTitle: item["groupTitle"] as? String ?? "",
+                                iconText: item["iconText"] as? String ?? "",
+                                label: item["label"] as? String ?? "",
+                                hint: item["hint"] as? String ?? "",
+                                isDanger: item["isDanger"] as? Bool ?? false
+                            )
+                        }
+                        self.controller.slashMenu = SlashMenuState(
+                            visible: true,
+                            mode: body["mode"] as? String ?? "slash",
+                            showSearchInput: body["showSearchInput"] as? Bool ?? false,
+                            searchText: body["searchText"] as? String ?? "",
+                            searchSyncToken: body["searchSyncToken"] as? Int ?? 0,
+                            items: mappedItems,
+                            selectedIndex: body["selectedIndex"] as? Int ?? 0,
+                            scrollSelectionToken: body["scrollSelectionToken"] as? Int ?? 0,
+                            emptyText: body["emptyText"] as? String ?? "",
+                            anchor: EditorAnchorRect.from(dict: body["anchor"] as? [String: Any])
+                        )
+                    } else if self.controller.slashMenu.visible {
+                        self.controller.slashMenu.visible = false
                     }
                 default:
                     break

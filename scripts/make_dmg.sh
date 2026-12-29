@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="ObsidianNotes"
 APP_BUNDLE="${1:-$ROOT_DIR/$APP_NAME.app}"
-VERSION="${2:-0.7.2}"
+VERSION="${2:-0.8.1}"
 OUT_DMG="${3:-$ROOT_DIR/Release/${APP_NAME}-v${VERSION}-macOS-Universal.dmg}"
 VOL_NAME="Obsidian Notes"
 

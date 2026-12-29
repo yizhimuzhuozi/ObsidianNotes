@@ -270,6 +270,28 @@ final class PinnedNotesStore: ObservableObject {
         }
     }
 
+    /// 笔记文件重命名后，同步更新已固定列表路径/书签与上次打开记录
+    @discardableResult
+    func updateNotePath(from oldURL: URL, to newURL: URL) -> PinnedNote {
+        let oldPath = oldURL.standardizedFileURL.path
+        let newStd = newURL.standardizedFileURL
+        let newBookmark = try? newStd.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+
+        if lastSelectedNotePath == oldPath {
+            lastSelectedNotePath = newStd.path
+        }
+
+        if let idx = notes.firstIndex(where: { $0.fileURL.standardizedFileURL.path == oldPath }) {
+            var updated = notes[idx]
+            updated.path = newStd.path
+            updated.bookmarkData = newBookmark
+            notes[idx] = updated
+            return updated
+        }
+
+        return PinnedNote(url: newStd, bookmarkData: newBookmark, isPinnedTop: false)
+    }
+
     func togglePinTop(_ note: PinnedNote) {
         guard let idx = notes.firstIndex(where: { $0.id == note.id }) else { return }
         var updated = notes[idx]
