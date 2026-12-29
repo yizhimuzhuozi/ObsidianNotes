@@ -252,12 +252,119 @@ final class NoteWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// 调试自拍：捕获当前完整窗口渲染结果（含 WebView 与浮层）
+    private var debugBackdropWindow: NSWindow?
+
+    /// 调试自拍舞台：在主浮窗下方铺设指定背景图窗口，以便真实捕获 Liquid Glass 实时折射与系统投影
+    func installDebugBackdrop(imageURL: URL, windowSize: NSSize = NSSize(width: 460, height: 740), padding: CGFloat = 52) {
+        guard let window, let screen = NSScreen.main, let bgImage = NSImage(contentsOf: imageURL) else { return }
+
+        // 固定标准展示尺寸并居中到主屏幕
+        let visible = screen.visibleFrame
+        let winOrigin = NSPoint(
+            x: floor(visible.midX - windowSize.width / 2),
+            y: floor(visible.midY - windowSize.height / 2)
+        )
+        let winFrame = NSRect(origin: winOrigin, size: windowSize)
+        window.setFrame(winFrame, display: true)
+
+        let stageFrame = winFrame.insetBy(dx: -padding, dy: -padding)
+        let backdrop = NSWindow(
+            contentRect: stageFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        backdrop.isOpaque = true
+        backdrop.backgroundColor = .black
+        backdrop.hasShadow = false
+        backdrop.ignoresMouseEvents = true
+        backdrop.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        backdrop.level = NSWindow.Level(rawValue: window.level.rawValue - 1)
+
+        let stageView = NSView(frame: NSRect(origin: .zero, size: stageFrame.size))
+        stageView.wantsLayer = true
+        if let cg = bgImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            stageView.layer?.contents = cg
+            stageView.layer?.contentsGravity = .resizeAspectFill
+            stageView.layer?.masksToBounds = true
+        }
+        stageView.autoresizingMask = [.width, .height]
+        backdrop.contentView = stageView
+
+        backdrop.orderFront(nil)
+        window.orderFrontRegardless()
+        debugBackdropWindow = backdrop
+    }
+
+    func removeDebugBackdrop() {
+        debugBackdropWindow?.orderOut(nil)
+        debugBackdropWindow = nil
+    }
+
+    /// 调试自拍：优先使用真实屏幕合成捕获（保留 Liquid Glass 折射与壁纸背景），无舞台时退回离屏渲染
     func captureDebugSnapshot(to url: URL, completion: @escaping @MainActor () -> Void) {
         guard let window, let contentView = window.contentView else {
             completion()
             return
         }
+
+        if let backdrop = debugBackdropWindow, let screen = NSScreen.screens.first {
+            let stageFrame = backdrop.frame
+            // AppKit 左下角坐标系 -> screencapture 左上角坐标系（以主屏高度为基准）
+            let primaryHeight = screen.frame.height
+            let x = Int(round(stageFrame.minX))
+            let y = Int(round(primaryHeight - stageFrame.maxY))
+            let w = Int(round(stageFrame.width))
+            let h = Int(round(stageFrame.height))
+
+            let rawURL = url.deletingPathExtension().appendingPathExtension("raw.png")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-x", "-R", "\(x),\(y),\(w),\(h)", rawURL.path]
+            try? proc.run()
+            proc.waitUntilExit()
+
+            if let rawImg = NSImage(contentsOf: rawURL),
+               let cg = rawImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                // 为外层背景图裁剪优雅的连续圆角（展示卡片质感）
+                let pxW = cg.width
+                let pxH = cg.height
+                let scale = CGFloat(pxW) / max(1, stageFrame.width)
+                let cornerPx = 24.0 * scale
+
+                if let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: pxW,
+                    pixelsHigh: pxH,
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                ) {
+                    NSGraphicsContext.saveGraphicsState()
+                    if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                        NSGraphicsContext.current = ctx
+                        let rect = NSRect(x: 0, y: 0, width: pxW, height: pxH)
+                        NSColor.clear.setFill()
+                        rect.fill()
+                        let clip = NSBezierPath(roundedRect: rect, xRadius: cornerPx, yRadius: cornerPx)
+                        clip.addClip()
+                        ctx.cgContext.draw(cg, in: rect)
+                    }
+                    NSGraphicsContext.restoreGraphicsState()
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: url)
+                    }
+                }
+            }
+            try? FileManager.default.removeItem(at: rawURL)
+            completion()
+            return
+        }
+
         let bounds = contentView.bounds
         guard let baseRep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else {
             completion()

@@ -6,12 +6,16 @@ import UniformTypeIdentifiers
 final class PinnedNotesStore: ObservableObject {
     static let shared = PinnedNotesStore()
 
+    /// 临时演示截屏模式（仅内存覆盖，不污染用户真实 UserDefaults 配置）
+    private var isEphemeralDemoMode = false
+
     @Published var notes: [PinnedNote] = [] {
         didSet { saveNotes() }
     }
 
     @Published var lastSelectedNoteID: UUID? {
         didSet {
+            guard !isEphemeralDemoMode else { return }
             if let id = lastSelectedNoteID {
                 UserDefaults.standard.set(id.uuidString, forKey: Keys.lastSelectedNoteID)
             } else {
@@ -22,6 +26,7 @@ final class PinnedNotesStore: ObservableObject {
 
     @Published var lastSelectedNotePath: String? {
         didSet {
+            guard !isEphemeralDemoMode else { return }
             if let path = lastSelectedNotePath, !path.isEmpty {
                 UserDefaults.standard.set(path, forKey: Keys.lastSelectedNotePath)
             } else {
@@ -69,6 +74,7 @@ final class PinnedNotesStore: ObservableObject {
     /// 新建日期笔记默认保存目录（同时用于任务日历扫描）
     @Published var newNoteDirectoryPath: String {
         didSet {
+            guard !isEphemeralDemoMode else { return }
             UserDefaults.standard.set(newNoteDirectoryPath, forKey: Keys.newNoteDirectory)
         }
     }
@@ -91,6 +97,7 @@ final class PinnedNotesStore: ObservableObject {
     /// 是否已完成首次启动引导
     @Published var hasCompletedOnboarding: Bool {
         didSet {
+            guard !isEphemeralDemoMode else { return }
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding)
         }
     }
@@ -505,7 +512,35 @@ final class PinnedNotesStore: ObservableObject {
         return items.sorted { $0.modifiedAt > $1.modifiedAt }
     }
 
+    /// 仅在调试截屏时生效：用干净的演示目录替换内存中的笔记列表与默认目录，绝不写入 UserDefaults
+    func enableDemoVault(directory: URL, forceOnboarding: Bool = false) {
+        isEphemeralDemoMode = true
+        newNoteDirectoryPath = directory.standardizedFileURL.path
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let mdFiles = files
+            .filter { $0.pathExtension.lowercased() == "md" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var pinned: [PinnedNote] = []
+        for (idx, url) in mdFiles.prefix(3).enumerated() {
+            pinned.append(PinnedNote(url: url, isPinnedTop: idx == 0))
+        }
+        notes = pinned
+        lastSelectedNoteID = pinned.first?.id
+        lastSelectedNotePath = pinned.first?.fileURL.standardizedFileURL.path
+        hideCompletedTasks = false
+        fontScale = .scale100
+        if forceOnboarding {
+            hasCompletedOnboarding = false
+        }
+    }
+
     private func saveNotes() {
+        guard !isEphemeralDemoMode else { return }
         if let data = try? JSONEncoder().encode(notes) {
             UserDefaults.standard.set(data, forKey: Keys.notes)
         }

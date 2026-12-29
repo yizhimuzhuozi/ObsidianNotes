@@ -21,6 +21,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory) // 仅菜单栏常驻，不占 Dock
 
         let store = PinnedNotesStore.shared
+        if let demoIdx = CommandLine.arguments.firstIndex(of: "--demo-vault"),
+           demoIdx + 1 < CommandLine.arguments.count {
+            let demoDir = URL(fileURLWithPath: CommandLine.arguments[demoIdx + 1])
+            store.enableDemoVault(
+                directory: demoDir,
+                forceOnboarding: CommandLine.arguments.contains("--onboarding")
+            )
+        }
         store.applyAppearance()
         setupMainMenu()
         setupStatusBar()
@@ -59,17 +67,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         UpdateManager.shared.startBackgroundChecks()
 
-        // 调试截屏模式：--snapshot <目录> [--preview-file <md路径>]
+        // 调试截屏模式：--snapshot <目录> [--preview-file <md路径>] [--snapshot-bg <壁纸路径>] [--appearance light|dark]
         if let idx = CommandLine.arguments.firstIndex(of: "--snapshot"),
            idx + 1 < CommandLine.arguments.count {
             let dir = URL(fileURLWithPath: CommandLine.arguments[idx + 1])
-            if let pIdx = CommandLine.arguments.firstIndex(of: "--preview-file"),
-               pIdx + 1 < CommandLine.arguments.count,
-               let ctrl = primaryWindowController {
-                let previewURL = URL(fileURLWithPath: CommandLine.arguments[pIdx + 1])
-                let raw = (try? String(contentsOf: previewURL, encoding: .utf8)) ?? ""
-                ctrl.session.currentNote = PinnedNote(url: previewURL)
-                ctrl.session.editorController.loadMarkdown(raw, title: previewURL.deletingPathExtension().lastPathComponent)
+            if let aIdx = CommandLine.arguments.firstIndex(of: "--appearance"),
+               aIdx + 1 < CommandLine.arguments.count {
+                let mode = CommandLine.arguments[aIdx + 1].lowercased()
+                if mode == "dark" {
+                    NSApp.appearance = NSAppearance(named: .darkAqua)
+                } else if mode == "light" {
+                    NSApp.appearance = NSAppearance(named: .aqua)
+                }
+            }
+            if let ctrl = primaryWindowController {
+                if let bgIdx = CommandLine.arguments.firstIndex(of: "--snapshot-bg"),
+                   bgIdx + 1 < CommandLine.arguments.count {
+                    let bgURL = URL(fileURLWithPath: CommandLine.arguments[bgIdx + 1])
+                    ctrl.installDebugBackdrop(imageURL: bgURL)
+                }
+                if let pIdx = CommandLine.arguments.firstIndex(of: "--preview-file"),
+                   pIdx + 1 < CommandLine.arguments.count {
+                    let previewURL = URL(fileURLWithPath: CommandLine.arguments[pIdx + 1])
+                    let raw = (try? String(contentsOf: previewURL, encoding: .utf8)) ?? ""
+                    ctrl.session.currentNote = PinnedNote(url: previewURL)
+                    ctrl.session.editorController.loadMarkdown(raw, title: previewURL.deletingPathExtension().lastPathComponent)
+                }
             }
             runDebugSnapshots(in: dir)
         }
@@ -79,14 +102,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard let ctrl = primaryWindowController else { return }
 
+        let finish: @MainActor () -> Void = {
+            ctrl.removeDebugBackdrop()
+            NSApp.terminate(nil)
+        }
+
         // 若带 --debug-update，拍摄中文更新弹窗截图
         if CommandLine.arguments.contains("--debug-update") {
             UpdateManager.shared.loadDemoUpdateForPreview()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                 ctrl.session.onShowUpdatePanel?()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                     ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("update_card.png")) {
-                        NSApp.terminate(nil)
+                        finish()
                     }
                 }
             }
@@ -95,15 +123,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 若带 --onboarding，拍摄引导流程三步截图
         if CommandLine.arguments.contains("--onboarding") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
                 ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("onboarding_step1.png")) {
                     ctrl.session.onDebugOverlay?("onboarding_2")
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                         ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("onboarding_step2.png")) {
                             ctrl.session.onDebugOverlay?("onboarding_3")
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
                                 ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("onboarding_step3.png")) {
-                                    NSApp.terminate(nil)
+                                    finish()
                                 }
                             }
                         }
@@ -113,22 +141,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+        // 若带 --only-main，仅拍主视图（适合快速拍深色模式或单页场景）
+        if CommandLine.arguments.contains("--only-main") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("1_main.png")) {
+                    finish()
+                }
+            }
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
             ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("1_main.png")) {
-                ctrl.session.onDebugOverlay?("heading")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("2_heading.png")) {
-                        ctrl.session.onDebugOverlay?("commands")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("3_commands.png")) {
-                                ctrl.session.onDebugOverlay?("notes")
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("4_notes.png")) {
-                                        ctrl.session.onDebugOverlay?("calendar")
+                ctrl.session.onDebugOverlay?("commands")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("3_commands.png")) {
+                        ctrl.session.onDebugOverlay?("notes")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("4_notes.png")) {
+                                ctrl.session.onDebugOverlay?("calendar")
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("5_calendar.png")) {
+                                        ctrl.session.onDebugOverlay?("none")
+                                        // 6. 呼出 `/` 斜杠命令菜单
                                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                            ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("5_calendar.png")) {
-                                                ctrl.session.onDebugOverlay?("none")
-                                                NSApp.terminate(nil)
+                                            ctrl.session.editorController.focus(toEnd: false)
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                                ctrl.session.editorController.openSlashMenu()
+                                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("6_slash.png")) {
+                                                        ctrl.session.editorController.dismissAllNativeEditorPopovers()
+                                                        // 7. 呼出 `@` / `⌘L` 全库双链菜单
+                                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                                            ctrl.session.editorController.focus(toEnd: false)
+                                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                                                ctrl.session.editorController.openWikiLinkMenu()
+                                                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+                                                                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("7_wikilink.png")) {
+                                                                        ctrl.session.editorController.dismissAllNativeEditorPopovers()
+                                                                        // 8. 触发链接悬停模式切换浮条（读取行内提及的真实坐标，原位渲染原生 Liquid Glass 浮条）
+                                                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                                                            ctrl.session.editorController.evaluateDebugJS("""
+                                                                            (() => {
+                                                                              const el = document.querySelector('.notion-link-mention');
+                                                                              if (!el) return null;
+                                                                              const r = el.getBoundingClientRect();
+                                                                              return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                                                            })()
+                                                                            """) { raw in
+                                                                                if let dict = raw as? [String: Any] {
+                                                                                    ctrl.session.editorController.linkPopover = LinkPopoverState(
+                                                                                        visible: true,
+                                                                                        kind: "external",
+                                                                                        activeMode: "mention",
+                                                                                        isFromPaste: false,
+                                                                                        anchor: EditorAnchorRect.from(dict: dict),
+                                                                                        preferBelow: false,
+                                                                                        sessionToken: 99
+                                                                                    )
+                                                                                }
+                                                                            }
+                                                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                                                                ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("9_link_menu.png")) {
+                                                                                    ctrl.session.editorController.dismissAllNativeEditorPopovers()
+                                                                                    // 9. 触发划词蓝色注释浮窗（点击高亮词直接呼出 Liquid Glass 注释卡片）
+                                                                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                                                                        ctrl.session.editorController.evaluateDebugJS("""
+                                                                                        (() => {
+                                                                                          const el = document.querySelector('.notion-comment-mark');
+                                                                                          if (el) {
+                                                                                            const r = el.getBoundingClientRect();
+                                                                                            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: r.left + 12, clientY: r.top + 8 }));
+                                                                                          }
+                                                                                        })()
+                                                                                        """)
+                                                                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                                                                                            ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("8_comment.png")) {
+                                                                                                ctrl.session.editorController.dismissAllNativeEditorPopovers()
+                                                                                                finish()
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

@@ -377,6 +377,20 @@ final class WebEditorController: ObservableObject {
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.performSlashMenuAction", args: [action, index])
     }
 
+    /// 调试截屏专用：在编辑器中执行一段 JS 以触发指定交互态
+    func evaluateDebugJS(_ script: String, completion: (@MainActor (Any?) -> Void)? = nil) {
+        guard isReady else {
+            completion?(nil)
+            return
+        }
+        webView?.evaluateJavaScript(script) { value, _ in
+            guard let completion else { return }
+            Task { @MainActor in
+                completion(value)
+            }
+        }
+    }
+
     fileprivate func handleReady() {
         isReady = true
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setLocale", args: [L10n.languageCode])

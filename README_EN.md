@@ -17,9 +17,9 @@
 <br />
 
 <p>
-  <img src="assets/preview-notebook.png" alt="Full Markdown Notebook: Images, Quotes, Link Mentions, and Code Blocks" width="46%" />
+  <img src="assets/preview-main.png" alt="Light Mode: Native Liquid Glass Floating Notebook & To-Do" width="46%" />
   &nbsp;&nbsp;
-  <img src="assets/preview-dark.png" alt="Dark Mode Task List and Bookmark Cards" width="46%" />
+  <img src="assets/preview-dark.png" alt="Dark Mode: Native Liquid Glass Floating Notebook & To-Do" width="46%" />
 </p>
 
 </div>
@@ -47,49 +47,51 @@ To break that loop, I built **Obsidian Notes**: the clean, instant floating wind
 
 ## Features
 
-### 1. Full Markdown Notebook (Text, Images, Code & Links)
-WYSIWYG editing directly on top of your local `.md` files—no proprietary database, no cloud lock-in:
-- **Rich Markdown Support**: Headings (H1–H3), bold, italic, underline, strikethrough, blockquotes, bullet/numbered lists, inline code, and syntax-highlighted code blocks, plus a collapsible bottom formatting bar.
-- **Instant Image Pasting & Quick Look**: Paste screenshots (`⌘V`) or drag images straight into a note. Images are saved automatically to your local attachment folder (`Attachments` by default), resizable by dragging edges, and previewable via double-click Quick Look.
-- **Hover Heading Folding**: Hover left of any heading to collapse sections visually without changing your Markdown file (collapsed arrows stay hidden until hovered).
-- **Obsidian-Safe Sync**: YAML frontmatter, `[[wikilinks]]`, and `#tags` remain intact; edits made inside Obsidian refresh automatically in the floating window.
+### 1. Native Liquid Glass Notebook · Full Markdown & Drag Reordering
+WYSIWYG editing directly on top of your local `.md` files—no proprietary database, no cloud lock-in, paired with native macOS Liquid Glass popovers (`macOS 26+` `.glassEffect` with translucent blur fallback on `macOS 14–15`):
+- **Rich Markdown & Typography**: Headings (H1–H3), bold, italic, underline, strikethrough, blockquotes, bullet/numbered lists, Markdown tables, inline code, and syntax-highlighted code blocks, plus a floating formatting bar. Includes `Allo` + `PingFang SC` weight matching and one-click CJK–Latin auto-spacing in `⌘K`.
+- **6-Dot Drag-and-Drop Reordering**: Hover the left edge of any task, list item, paragraph, heading, code block, image, or bookmark card to drag and reorder—with smart list merging/splitting and moving folded heading groups together.
+- **Instant Image Pasting & Inline Rename**: Paste screenshots (`⌘V`) or drag images straight into a note (saved to `Attachments`, resizable, Quick Look on double-click). Click the header title to rename the `.md` file inline and auto-update links across your Obsidian vault.
+- **Obsidian-Safe Sync**: Hover-to-fold headings without mutating Markdown; YAML frontmatter, `[[wikilinks]]`, `^blockId`, and `#tags` remain 100% lossless with live reload.
+
+### 2. Notion-Style `/` Slash Commands & `@` Vault-Wide Wikilinks
+- **Inline Slash Menu (`/` or `⌘/`)**: Open a native Liquid Glass menu to convert block types, insert tables/images/today's date/dividers, or duplicate/delete the current line with instant filtering.
+- **Vault-Wide Wikilinks & Anchor Jumps (`@`, `[[`, or `⌘L`)**: Search every `.md` note in your Obsidian vault and drill into `#headings` or `^blocks`. Link selected text directly, left-click to jump smoothly, `Option+Click` to open in a separate window, navigate with `⌘[` / `⌘]`, and keep trailing `^blockId` markers invisible yet lossless on disk.
 
 <p align="center">
-  <img src="assets/preview-notebook.png" alt="Light Mode Markdown Notebook" width="46%" />
+  <img src="assets/preview-slash.png" alt="Notion-Style Slash Command Menu" width="46%" />
   &nbsp;&nbsp;
-  <img src="assets/preview-notebook-dark.png" alt="Dark Mode Markdown Notebook" width="46%" />
+  <img src="assets/preview-wikilink.png" alt="Vault-Wide Obsidian Wikilink Search Menu" width="46%" />
 </p>
 
-### 2. Notion-Style Link Mentions & Bookmark Cards
-Hover over any URL in your note to bring up the inline switcher:
-- **Three Display Modes**: Switch between raw **URL**, compact inline **Mention** (`[favicon] Title`, aligned cleanly inside paragraphs and task rows), and **Bookmark Card** (preview card with title, description, domain, and thumbnail).
-- **Inline Renaming**: Click the pencil icon to give any link a cleaner short name—saved back as standard Markdown.
-- **One-Click Open**: Left-click opens the link in your default browser; hold `Option` + click to edit the link text.
+### 3. Notion-Style Inline Comments & Link Bookmark Cards
+- **Inline Selection Comments (`⇧⌘M`)**: Highlight text to reveal a floating Liquid Glass pill (Comment / Wikilink); hover or click highlighted text to view, edit, or delete comments—stored natively as Obsidian `==text==%% comment %%`.
+- **Three Link Display Modes**: Hover any URL to switch between raw **URL**, compact inline **Mention** (`[favicon] Title`), and **Bookmark Card** (title, description, domain, and thumbnail), with inline renaming. Left-click opens in your browser; `Option+Click` edits link text.
 
 <p align="center">
-  <img src="assets/preview-link-menu.png" alt="Link Hover Toolbar" width="46%" />
-</p>
-
-### 3. Two-Way Task Sync & Header Task Calendar
-- **Obsidian Tasks Compatible**: Checking `- [ ]` writes `✅ YYYY-MM-DD` automatically to your `.md` file; unchecking removes it.
-- **Header Task Calendar**: Click the note title at the top center to open a compact monthly calendar tracking **added**, **due**, and **completed** tasks. Clean blue/green dots keep the view uncluttered; click any date to show count badges and jump directly to each task's source note.
-
-<p align="center">
-  <img src="assets/preview-main.png" alt="Task List View" width="46%" />
+  <img src="assets/preview-comment.png" alt="Notion-Style Inline Comment Popover" width="46%" />
   &nbsp;&nbsp;
-  <img src="assets/preview-calendar.png" alt="Header Task Calendar" width="46%" />
+  <img src="assets/preview-link-menu.png" alt="Native Liquid Glass Link Mode Switcher" width="46%" />
 </p>
 
-### 4. Global Hotkey, Multi-Window & Command Palette
+### 4. Two-Way Task Sync, Compact Green Dots & Header Calendar
+- **Obsidian Tasks Compatible**: Checking `- [ ]` writes `✅ YYYY-MM-DD` automatically to your `.md` file while rendering visually as a clean trailing green dot (hover to inspect the date). Toggle hiding completed tasks anytime via `⌘K`.
+- **Header Task & Daily Note Calendar**: Click the centered header title to open a Liquid Glass monthly calendar showing **notes** (orange), **added/due** (blue), and **completed** (green) dots. Click any note to open it, or click any task to unfold headings and scroll directly to the exact task row.
+
+<p align="center">
+  <img src="assets/preview-calendar.png" alt="Header Task and Daily Note Calendar" width="48%" />
+</p>
+
+### 5. Global Hotkey, Multi-Window & Native Command Palette
 - **Menu Bar App**: Stays out of your Dock. Press `⌥N` to pop up always-on-top, press again to hide without quitting.
-- **Detachable Windows**: Press `⇧⌘N` to open any note in its own floating window (e.g., today's tasks on one side, scratchpad on the other).
-- **Command Palette & Switcher**: Press `⌘K` to create today's note, open in Obsidian, scale fonts (`100% / 120% / 150%`), switch appearance, or toggle **English / 简体中文** live without restarting. Press `⌘P` to search pinned notes.
-- **Everyday Polish**: Auto-scrolls smoothly when pressing Enter or arrow keys near the bottom toolbar; supports Apple Intelligence Writing Tools on macOS 15.2+.
+- **Detachable Windows**: Press `⇧⌘N` to open any note in its own floating window, with live cross-window sync on renames and link rewrites.
+- **Command Palette & Switcher**: Press `⌘K` to create today's note, rename notes, hide completed tasks, auto-space CJK/Latin, scale fonts (`100% / 120% / 150%`), switch appearance, or toggle **English / 简体中文** live. Press `⌘P` to search pinned and folder notes.
+- **Everyday Polish**: Smooth top/bottom scroll edge fade, Apple Intelligence Writing Tools on macOS 15.2+, and built-in update checks.
 
 <p align="center">
-  <img src="assets/preview-command.png" alt="Command Palette" width="46%" />
+  <img src="assets/preview-command.png" alt="Native Liquid Glass Command Palette" width="46%" />
   &nbsp;&nbsp;
-  <img src="assets/preview-notes.png" alt="Pinned Notes Switcher" width="46%" />
+  <img src="assets/preview-notes.png" alt="Pinned & Folder Notes Switcher" width="46%" />
 </p>
 
 ---
