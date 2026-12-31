@@ -9,28 +9,47 @@ function taskListPlugin(md) {
     const tokens = state.tokens
     const listStack = []
 
+    // 1. 先标记哪些 list_item 是 taskItem，并记录每个 bullet_list 的混合情况
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i]
       if (token.type === 'bullet_list_open') {
-        listStack.push({ openIdx: i, hasTask: false })
+        listStack.push({ openIdx: i, hasTask: false, hasNormal: false, items: [] })
       } else if (token.type === 'bullet_list_close') {
         const listInfo = listStack.pop()
-        if (listInfo && listInfo.hasTask) {
+        if (!listInfo) continue
+        if (listInfo.hasTask && !listInfo.hasNormal) {
           tokens[listInfo.openIdx].attrSet('data-type', 'taskList')
+        } else if (listInfo.hasTask && listInfo.hasNormal) {
+          // 同一层级混排普通列表项与待办项：标记待拆分，避免 TipTap 把普通 li 错包进空 taskItem
+          listInfo.closeIdx = i
+          listInfo.needsSplit = true
+          state.env.__mixedTaskLists = state.env.__mixedTaskLists || []
+          state.env.__mixedTaskLists.push(listInfo)
         }
       } else if (token.type === 'list_item_open' && listStack.length > 0) {
+        let isTask = false
         if (
           i + 2 < tokens.length &&
           tokens[i + 1].type === 'paragraph_open' &&
           tokens[i + 2].type === 'inline'
         ) {
           const inlineToken = tokens[i + 2]
-          const match = inlineToken.content.match(/^\[([ xX])\](?:\s+(.*)|$)/)
+          const match = inlineToken.content.match(/^\[([ xX\/!-])\](?:\s+(.*)|$)/)
           if (match) {
-            const checked = match[1].toLowerCase() === 'x'
+            isTask = true
+            const rawFlag = match[1].toLowerCase()
+            const statusMap = {
+              ' ': 'todo',
+              x: 'done',
+              '/': 'in_progress',
+              '!': 'urgent',
+              '-': 'cancelled',
+            }
+            const status = statusMap[rawFlag] || 'todo'
+            const checked = status === 'done'
             token.attrSet('data-type', 'taskItem')
             token.attrSet('data-checked', checked ? 'true' : 'false')
-            listStack[listStack.length - 1].hasTask = true
+            token.attrSet('data-status', status)
             tokens[i + 1].hidden = false
             for (let j = i + 3; j < tokens.length; j++) {
               if (tokens[j].type === 'paragraph_close') {
@@ -58,8 +77,50 @@ function taskListPlugin(md) {
             }
           }
         }
+        const currentList = listStack[listStack.length - 1]
+        if (isTask) currentList.hasTask = true
+        else currentList.hasNormal = true
+        if (token.level === tokens[currentList.openIdx].level + 1) {
+          currentList.items.push({ openIdx: i, isTask })
+        }
       }
     }
+
+    // 2. 按从后往前的顺序拆分混排的 bullet_list（避免下标偏移）
+    const mixed = state.env.__mixedTaskLists
+    if (!Array.isArray(mixed) || mixed.length === 0) return
+    mixed.sort((a, b) => b.openIdx - a.openIdx)
+
+    for (const info of mixed) {
+      const openTok = tokens[info.openIdx]
+      const closeTok = tokens[info.closeIdx]
+      if (!openTok || !closeTok) continue
+
+      const itemGroups = []
+      let currentGroup = null
+      for (let idx = 0; idx < info.items.length; idx++) {
+        const item = info.items[idx]
+        const nextItemStart = idx + 1 < info.items.length ? info.items[idx + 1].openIdx : info.closeIdx
+        const slice = tokens.slice(item.openIdx, nextItemStart)
+        if (!currentGroup || currentGroup.isTask !== item.isTask) {
+          currentGroup = { isTask: item.isTask, tokens: [] }
+          itemGroups.push(currentGroup)
+        }
+        currentGroup.tokens.push(...slice)
+      }
+
+      const replacement = []
+      for (const group of itemGroups) {
+        const newOpen = new state.Token('bullet_list_open', 'ul', 1)
+        newOpen.level = openTok.level
+        if (group.isTask) newOpen.attrSet('data-type', 'taskList')
+        const newClose = new state.Token('bullet_list_close', 'ul', -1)
+        newClose.level = closeTok.level
+        replacement.push(newOpen, ...group.tokens, newClose)
+      }
+      tokens.splice(info.openIdx, info.closeIdx - info.openIdx + 1, ...replacement)
+    }
+    delete state.env.__mixedTaskLists
   })
 }
 
@@ -549,8 +610,17 @@ function serializeBlock(node, indent) {
     }
     case 'taskList': {
       const lines = []
+      const markerByStatus = {
+        todo: '- [ ] ',
+        in_progress: '- [/] ',
+        urgent: '- [!] ',
+        done: '- [x] ',
+        cancelled: '- [-] ',
+      }
       node.forEach((item) => {
-        lines.push(serializeListItem(item, indent, item.attrs.checked ? '- [x] ' : '- [ ] '))
+        const status = item.attrs.status || (item.attrs.checked ? 'done' : 'todo')
+        const marker = markerByStatus[status] || (item.attrs.checked ? '- [x] ' : '- [ ] ')
+        lines.push(serializeListItem(item, indent, marker))
       })
       return lines.join('\n')
     }
@@ -601,15 +671,33 @@ function serializeListItem(item, indent, marker) {
       parts.push(serializeBlock(child, indent + 1))
     } else {
       const blockText = serializeBlock(child, indent + 1)
+      const childPad = `${pad}${' '.repeat(marker.length)}`
+      const indentLines = (text, prefix) =>
+        text
+          .split('\n')
+          .map((line) => (line ? `${prefix}${line}` : ''))
+          .join('\n')
       if (firstLine) {
-        parts.push(`${pad}${marker}${blockText}`)
+        const lines = blockText.split('\n')
+        const first = `${pad}${marker}${lines[0] || ''}`
+        const rest = lines
+          .slice(1)
+          .map((line) => (line ? `${childPad}${line}` : ''))
+        parts.push([first, ...rest].join('\n'))
         firstLine = false
-      } else if (child.type.name === 'linkBookmark') {
-        // 列表项内的书签卡片需与上方文字隔一个空行，保证重新解析时稳定还原为独立块级书签
-        parts.push('')
-        parts.push(`${pad}  ${blockText}`)
+      } else if (
+        child.type.name === 'linkBookmark' ||
+        child.type.name === 'blockquote' ||
+        child.type.name === 'codeBlock'
+      ) {
+        // 列表项内的书签卡片、引用块、代码块与上方内容隔一个空行，
+        // 保证 Obsidian 实时预览下块级边界清晰不粘连、重解析更稳定
+        if (parts.length > 0 && parts[parts.length - 1] !== '') {
+          parts.push('')
+        }
+        parts.push(indentLines(blockText, `${pad}  `))
       } else {
-        parts.push(`${pad}  ${blockText}`)
+        parts.push(indentLines(blockText, `${pad}  `))
       }
     }
   })

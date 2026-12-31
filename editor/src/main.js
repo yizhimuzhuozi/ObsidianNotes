@@ -4,7 +4,6 @@ import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import StarterKit from '@tiptap/starter-kit'
 import TaskList from '@tiptap/extension-task-list'
-import TaskItem from '@tiptap/extension-task-item'
 import Link from '@tiptap/extension-link'
 import Placeholder from '@tiptap/extension-placeholder'
 import Underline from '@tiptap/extension-underline'
@@ -25,6 +24,12 @@ import {
   CommentMark,
   createSlashCommandKeyHandler,
   ObsidianBlockId,
+  ObsidianTaskItem,
+  FoldableList,
+  setFoldableListNoteKey,
+  unfoldListItemsContainingPos,
+  animatePageFadeFold,
+  cancelFoldAnimationFor,
   COMMENT_BUBBLE_SVG,
   COMMENT_ADD_SVG,
   WIKI_LINK_ACTION_SVG,
@@ -34,6 +39,7 @@ import {
   getCachedLinkMeta,
   normalizeUrlKey,
   refreshCodeBlockLocaleLabels,
+  refreshTaskStatusLocaleLabels,
   tEditor,
 } from './extensions.js'
 
@@ -192,18 +198,39 @@ function updateScrollEdgeFades() {
 }
 
 let lastKeyboardScrollIntentAt = 0
+let lastUserScrollIntentAt = 0
+let isProgrammaticCaretScroll = false
+
+function cancelPendingCaretScroll() {
+  cancelAnimationFrame(caretScrollRAF)
+  caretScrollRAF = null
+}
+
+function markUserScrollIntent() {
+  lastUserScrollIntentAt = Date.now()
+  lastKeyboardScrollIntentAt = 0
+  cancelPendingCaretScroll()
+}
+
+function shouldAllowAutoScrollToCaret() {
+  if (isLoadingExternal) return false
+  const now = Date.now()
+  if (now - lastUserScrollIntentAt <= 400) return false
+  return now - lastKeyboardScrollIntentAt <= 260
+}
 
 /**
  * 光标边缘平滑跟随滚动：
  * 仅在用户通过键盘（回车、方向键、打字）移动光标后的短暂窗口内触发，
- * 避免鼠标点击悬浮工具条、切换链接模式或后台回填标题时把页面拉回文档底部。
+ * 并在用户主动滚动（触控板/滚轮）时立即取消，避免把视口拉回底部光标位置。
  */
 let caretScrollRAF = null
 function ensureCaretVisible(ed) {
-  if (isLoadingExternal || !ed || !ed.isFocused) return
-  if (Date.now() - lastKeyboardScrollIntentAt > 260) return
-  cancelAnimationFrame(caretScrollRAF)
+  if (!ed || !ed.isFocused || !shouldAllowAutoScrollToCaret()) return
+  cancelPendingCaretScroll()
   caretScrollRAF = requestAnimationFrame(() => {
+    caretScrollRAF = null
+    if (!ed || !ed.isFocused || !shouldAllowAutoScrollToCaret()) return
     try {
       const sel = ed.state.selection
       if (!sel || !ed.view) return
@@ -212,12 +239,18 @@ function ensureCaretVisible(ed) {
       const bottomSafeMargin = 96 // 避开底部悬浮玻璃工具栏与渐隐区
       const topSafeMargin = 78 // 避开顶部悬浮标题栏与渐隐区
       const vh = window.innerHeight
+      let delta = 0
       if (coords.bottom > vh - bottomSafeMargin) {
-        const delta = coords.bottom - (vh - bottomSafeMargin) + 14
-        scrollByY(delta)
+        delta = coords.bottom - (vh - bottomSafeMargin) + 14
       } else if (coords.top < topSafeMargin) {
-        const delta = coords.top - topSafeMargin - 14
+        delta = coords.top - topSafeMargin - 14
+      }
+      if (delta !== 0) {
+        isProgrammaticCaretScroll = true
         scrollByY(delta)
+        requestAnimationFrame(() => {
+          isProgrammaticCaretScroll = false
+        })
       }
     } catch {}
   })
@@ -229,12 +262,271 @@ function isStandaloneUrl(text) {
   return /^https?:\/\/[^\s<>"{}|\\^`[\]]+$/i.test(trimmed)
 }
 
+function looksLikeMarkdown(text) {
+  const s = String(text || '')
+  if (!s.trim()) return false
+  // 块级 Markdown 特征（任意一行命中即视为 Markdown 粘贴）
+  if (/(^|\n)\s{0,3}#{1,6}\s+\S/.test(s)) return true
+  if (/(^|\n)\s*[-*+]\s+\[[ xX\/!-]\](\s|$)/.test(s)) return true
+  if (/(^|\n)\s*[-*+]\s+\S/.test(s)) return true
+  if (/(^|\n)\s*\d+\.\s+\S/.test(s)) return true
+  if (/(^|\n)\s*>\s+\S/.test(s)) return true
+  if (/(^|\n)\s*```/.test(s)) return true
+  if (/(^|\n)\s*---\s*(\n|$)/.test(s)) return true
+  // 行内 Markdown 特征：链接/书签/提及/图片/粗体/删除线/双链
+  if (/\[[^\]]+\]\([^)\s]+(?:\s+"[^"]*")?\)/.test(s)) return true
+  if (/\[\[[^\]\n]+\]\]/.test(s)) return true
+  if (/!\[[^\]]*\]\([^)]+\)/.test(s)) return true
+  if (/\*\*[^*\n]+\*\*/.test(s)) return true
+  if (/~~[^~\n]+~~/.test(s)) return true
+  return false
+}
+
 const SlashCommandKeyHandler = createSlashCommandKeyHandler((_view, event) => {
   if (handleWikiMentionEditorKeyDown(event)) return true
   return handleSlashMenuEditorKeyDown(event)
 })
 
 const calendarJumpHighlightKey = new PluginKey('calendarJumpHighlight')
+const searchHighlightKey = new PluginKey('searchHighlight')
+
+function collectSearchMatches(doc, rawQuery) {
+  const query = String(rawQuery || '')
+  if (!query) return []
+  const lowerQuery = query.toLowerCase()
+  const hideCompleted = document.body.classList.contains('hide-completed-tasks')
+  const matches = []
+
+  doc.descendants((node, pos) => {
+    if (
+      hideCompleted &&
+      node.type.name === 'taskItem' &&
+      (Boolean(node.attrs.checked) || node.attrs.status === 'cancelled')
+    ) {
+      return false
+    }
+    if (!node.isTextblock) return
+
+    const chars = []
+    const positions = []
+
+    node.descendants((child, childOffset) => {
+      const childAbsPos = pos + 1 + childOffset
+      if (child.isText && child.text) {
+        const text = child.text
+        // 跳过 EmojiSoftener 视觉隐藏的完成日期与定时日期，避免出现看不见的幽灵匹配
+        const hiddenRanges = []
+        const metaDateRegex = /(\s*)(?:✅\s*\d{4}-\d{2}-\d{2}|(?:📅|⏳)\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)/g
+        let m
+        while ((m = metaDateRegex.exec(text)) !== null) {
+          hiddenRanges.push([m.index, m.index + m[0].length])
+        }
+        let hIdx = 0
+        for (let i = 0; i < text.length; i++) {
+          while (hIdx < hiddenRanges.length && i >= hiddenRanges[hIdx][1]) {
+            hIdx += 1
+          }
+          if (hIdx < hiddenRanges.length && i >= hiddenRanges[hIdx][0] && i < hiddenRanges[hIdx][1]) {
+            continue
+          }
+          chars.push(text[i])
+          positions.push(childAbsPos + i)
+        }
+      } else if (child.isInline) {
+        // 用不可匹配哨兵隔开行内原子节点，防止左右文字错误拼接匹配
+        chars.push('\uFFFC')
+        positions.push(-1)
+      }
+    })
+
+    if (chars.length === 0) return
+    const lowerBlock = chars.join('').toLowerCase()
+    let cursor = 0
+    while (cursor <= lowerBlock.length - lowerQuery.length) {
+      const idx = lowerBlock.indexOf(lowerQuery, cursor)
+      if (idx === -1) break
+      const from = positions[idx]
+      const endPos = positions[idx + lowerQuery.length - 1]
+      if (from >= 0 && endPos >= 0) {
+        matches.push({ from, to: endPos + 1 })
+      }
+      cursor = idx + lowerQuery.length
+    }
+    return false
+  })
+
+  return matches
+}
+
+function buildSearchDecorations(doc, matches, activeIndex) {
+  if (!matches || matches.length === 0) return DecorationSet.empty
+  const decos = []
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i]
+    if (m.from < 0 || m.to > doc.content.size || m.from >= m.to) continue
+    decos.push(
+      Decoration.inline(m.from, m.to, {
+        class: i === activeIndex ? 'search-match search-match-active' : 'search-match',
+      })
+    )
+  }
+  return DecorationSet.create(doc, decos)
+}
+
+let lastPostedFindStateKey = ''
+function notifySwiftFindState(pluginState) {
+  const total = pluginState?.matches?.length || 0
+  const current = total > 0 && pluginState.activeIndex >= 0 ? pluginState.activeIndex : -1
+  const key = `${total}:${current}`
+  if (key === lastPostedFindStateKey) return
+  lastPostedFindStateKey = key
+  postToSwift({ type: 'findStateChanged', total, current })
+}
+
+let searchScrollRAF = null
+function scrollToActiveSearchMatch(match, smooth = true) {
+  if (!match || !editor || editor.isDestroyed) return
+  if (isPageFolded) {
+    setPageFolded(false)
+  }
+  unfoldHeadingsContainingPos(match.from)
+  unfoldListItemsContainingPos(editor, match.from)
+
+  cancelAnimationFrame(searchScrollRAF)
+  searchScrollRAF = requestAnimationFrame(() => {
+    searchScrollRAF = null
+    if (!editor || editor.isDestroyed) return
+    let rect = null
+    const activeEl = editor.view?.dom?.querySelector('.search-match-active')
+    if (activeEl) {
+      const r = activeEl.getBoundingClientRect()
+      if (r && (r.width > 0 || r.height > 0)) {
+        rect = { top: r.top, bottom: r.bottom }
+      }
+    }
+    if (!rect) {
+      try {
+        const coords = editor.view.coordsAtPos(match.from)
+        if (coords) {
+          rect = { top: coords.top, bottom: coords.bottom }
+        }
+      } catch {}
+    }
+    if (!rect) return
+
+    const vh = window.innerHeight
+    const topSafe = 138
+    const bottomSafe = 96
+    if (rect.top >= topSafe && rect.bottom <= vh - bottomSafe) {
+      return
+    }
+    const desiredTop = Math.max(142, Math.round(vh * 0.34))
+    const nextTop = Math.max(0, getScrollTop() + rect.top - desiredTop)
+    if (scrollViewportEl) {
+      scrollViewportEl.scrollTo({ top: nextTop, behavior: smooth ? 'smooth' : 'auto' })
+    } else {
+      window.scrollTo({ top: nextTop, behavior: smooth ? 'smooth' : 'auto' })
+    }
+    requestAnimationFrame(updateScrollEdgeFades)
+  })
+}
+
+const SearchHighlight = Extension.create({
+  name: 'searchHighlight',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: searchHighlightKey,
+        state: {
+          init() {
+            return {
+              query: '',
+              matches: [],
+              activeIndex: -1,
+              decorations: DecorationSet.empty,
+            }
+          },
+          apply(tr, prev, _oldState, newState) {
+            const meta = tr.getMeta(searchHighlightKey)
+            if (meta) {
+              if (meta.type === 'clear') {
+                return {
+                  query: '',
+                  matches: [],
+                  activeIndex: -1,
+                  decorations: DecorationSet.empty,
+                }
+              }
+              if (meta.type === 'setQuery') {
+                const nextQuery = String(meta.query || '')
+                if (!nextQuery) {
+                  return {
+                    query: '',
+                    matches: [],
+                    activeIndex: -1,
+                    decorations: DecorationSet.empty,
+                  }
+                }
+                const matches = collectSearchMatches(newState.doc, nextQuery)
+                const activeIndex = matches.length > 0 ? 0 : -1
+                return {
+                  query: nextQuery,
+                  matches,
+                  activeIndex,
+                  decorations: buildSearchDecorations(newState.doc, matches, activeIndex),
+                }
+              }
+              if (meta.type === 'step') {
+                if (!prev.query || prev.matches.length === 0) return prev
+                const count = prev.matches.length
+                const delta = meta.delta >= 0 ? 1 : -1
+                const nextIndex = (prev.activeIndex + delta + count) % count
+                return {
+                  ...prev,
+                  activeIndex: nextIndex,
+                  decorations: buildSearchDecorations(newState.doc, prev.matches, nextIndex),
+                }
+              }
+              if (meta.type === 'refresh') {
+                if (!prev.query) return prev
+                const matches = collectSearchMatches(newState.doc, prev.query)
+                const preferred = typeof meta.preferredIndex === 'number' ? meta.preferredIndex : prev.activeIndex
+                const activeIndex = matches.length > 0
+                  ? Math.max(0, Math.min(preferred < 0 ? 0 : preferred, matches.length - 1))
+                  : -1
+                return {
+                  query: prev.query,
+                  matches,
+                  activeIndex,
+                  decorations: buildSearchDecorations(newState.doc, matches, activeIndex),
+                }
+              }
+            }
+
+            if (tr.docChanged && prev.query) {
+              const matches = collectSearchMatches(newState.doc, prev.query)
+              const prevIdx = prev.activeIndex < 0 ? 0 : prev.activeIndex
+              const activeIndex = matches.length > 0 ? Math.min(prevIdx, matches.length - 1) : -1
+              return {
+                query: prev.query,
+                matches,
+                activeIndex,
+                decorations: buildSearchDecorations(newState.doc, matches, activeIndex),
+              }
+            }
+
+            return prev
+          },
+        },
+        props: {
+          decorations(state) {
+            return this.getState(state)?.decorations || DecorationSet.empty
+          },
+        },
+      }),
+    ]
+  },
+})
 
 const CalendarJumpHighlight = Extension.create({
   name: 'calendarJumpHighlight',
@@ -272,6 +564,7 @@ const editor = new Editor({
   extensions: [
     SlashCommandKeyHandler,
     CalendarJumpHighlight,
+    SearchHighlight,
     StarterKit.configure({
       heading: false,
       codeBlock: false,
@@ -292,7 +585,7 @@ const editor = new Editor({
     WikiLink,
     CommentMark,
     TaskList,
-    TaskItem.configure({
+    ObsidianTaskItem.configure({
       nested: true,
     }),
     Underline,
@@ -308,12 +601,13 @@ const editor = new Editor({
     }),
     EmojiSoftener,
     ObsidianBlockId,
+    FoldableList,
     BlockDragHandle,
   ],
   content: '<p></p>',
   autofocus: false,
   onUpdate({ editor, transaction }) {
-    if (isLoadingExternal || transaction?.getMeta('headingFoldOnly')) return
+    if (isLoadingExternal || transaction?.getMeta('headingFoldOnly') || transaction?.getMeta('listFoldOnly')) return
     // 检测是否通过键盘 Backspace / 剪切删除了包含 #^blockId 的双链，自动清理无人引用的孤立 blockId
     if (transaction?.docChanged && transaction.before) {
       handleRemovedWikiLinksInTransaction(transaction.before, editor.state.doc)
@@ -351,10 +645,17 @@ const editor = new Editor({
   },
   onTransaction({ editor }) {
     postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
+    const findState = searchHighlightKey.getState(editor.state)
+    if (findState) {
+      notifySwiftFindState(findState)
+    }
   },
   editorProps: {
     scrollThreshold: { top: 76, bottom: 96, left: 0, right: 0 },
     scrollMargin: { top: 76, bottom: 96, left: 0, right: 0 },
+    // 统一由 ensureCaretVisible 控制键盘输入时的光标跟随，
+    // 彻底阻止 ProseMirror 在 DOM 同步、IME 提交或用户滚动期间把页面强行拉回光标位置。
+    handleScrollToSelection: () => true,
     handlePaste(_view, event) {
       const items = event.clipboardData?.items
       if (items) {
@@ -416,6 +717,17 @@ const editor = new Editor({
             )
           } catch {}
         })
+        return true
+      }
+
+      // 粘贴 Markdown 文本：在代码块外直接实时解析渲染，无需切换文档
+      // 必须关闭 insertContent 默认的 preserveWhitespace: 'full'，否则 HTML 标签间的换行会变成多余空行
+      if (!editor.isActive('codeBlock') && plain && looksLikeMarkdown(plain)) {
+        event.preventDefault()
+        const html = markdownToHtml(plain)
+        editor.chain().focus().insertContent(html, {
+          parseOptions: { preserveWhitespace: false },
+        }).run()
         return true
       }
 
@@ -618,21 +930,78 @@ function convertLinkMode(ctx, targetMode) {
       url,
       title: bestTitle,
     })
+    const isRangeWhitespaceOnly = (doc, start, end) => {
+      if (end <= start) return true
+      let empty = true
+      doc.nodesBetween(start, end, (node) => {
+        if (!empty) return false
+        if (!node.isText && node.isInline) {
+          empty = false
+        }
+      })
+      return empty && doc.textBetween(start, end).trim() === ''
+    }
     const $from = state.doc.resolve(from)
     const parent = $from.parent
     const isTopLevelParagraph = $from.depth === 1 && parent.type.name === 'paragraph'
     const onlyThisLinkInParent =
       parent.type.name === 'paragraph' &&
-      state.doc.textBetween($from.start(), from).trim() === '' &&
-      state.doc.textBetween(to, $from.end()).trim() === '' &&
-      from === $from.start() &&
-      to === $from.end()
+      isRangeWhitespaceOnly(state.doc, $from.start(), from) &&
+      isRangeWhitespaceOnly(state.doc, to, $from.end())
+
+    const paraDepth = $from.depth
+    const containerNode = paraDepth >= 2 ? $from.node(paraDepth - 1) : null
+    const isDirectInBlockquote = containerNode?.type?.name === 'blockquote'
+    const isDirectInListItem =
+      containerNode &&
+      (containerNode.type.name === 'listItem' || containerNode.type.name === 'taskItem')
 
     if (isTopLevelParagraph && onlyThisLinkInParent) {
       // 独占顶层整段：直接替换为书签卡片
       tr = tr.replaceWith($from.before(1), $from.after(1), bookmarkNode)
+    } else if (isDirectInBlockquote && onlyThisLinkInParent) {
+      // 引用块内独占整段：直接替换为书签卡片（blockquote 支持 block+）
+      tr = tr.replaceWith($from.before(paraDepth), $from.after(paraDepth), bookmarkNode)
+    } else if (isDirectInListItem && onlyThisLinkInParent && containerNode.childCount === 1 && paraDepth >= 3) {
+      // 列表项内独占整个列表项：移除空列表项，把书签直接放到原位，避免留下孤零零的空圆点行 `• |`
+      const itemDepth = paraDepth - 1
+      const listDepth = itemDepth - 1
+      const listNode = $from.node(listDepth)
+      const itemIndex = $from.index(listDepth)
+      const itemFrom = $from.before(itemDepth)
+      const itemTo = $from.after(itemDepth)
+      const listFrom = $from.before(listDepth)
+      const listTo = $from.after(listDepth)
+
+      if (listNode.childCount === 1) {
+        // 当前列表只有这一项（含嵌套子列表场景）：直接用书签卡片替换整个列表
+        tr = tr.replaceWith(listFrom, listTo, bookmarkNode)
+      } else if (itemIndex === 0) {
+        // 列表第一项：删掉该项并在列表前插入书签
+        tr = tr.delete(itemFrom, itemTo)
+        tr = tr.insert(tr.mapping.map(listFrom), bookmarkNode)
+      } else if (itemIndex === listNode.childCount - 1) {
+        // 列表最后一项：删掉该项并在列表后插入书签
+        tr = tr.delete(itemFrom, itemTo)
+        tr = tr.insert(tr.mapping.map(listTo), bookmarkNode)
+      } else {
+        // 列表中间项：原地拆分为 [前半列表, 书签卡片, 后半列表]
+        const beforeItems = []
+        const afterItems = []
+        listNode.forEach((child, _offset, idx) => {
+          if (idx < itemIndex) beforeItems.push(child)
+          else if (idx > itemIndex) afterItems.push(child)
+        })
+        const beforeList = listNode.type.create(listNode.attrs, beforeItems)
+        const afterAttrs =
+          listNode.type.name === 'orderedList'
+            ? { ...listNode.attrs, start: (listNode.attrs.start || 1) + beforeItems.length }
+            : listNode.attrs
+        const afterList = listNode.type.create(afterAttrs, afterItems)
+        tr = tr.replaceWith(listFrom, listTo, [beforeList, bookmarkNode, afterList])
+      }
     } else if ($from.depth >= 1) {
-      // 查找是否在 taskItem / listItem 中：若是，直接插在当前段落紧下方（留在当前任务项内部，绝不跑去整个列表底部）
+      // 查找是否在 taskItem / listItem / blockquote 中：若是，直接插在当前段落紧下方（留在当前项内部，绝不跑去整个列表底部）
       let insertAfterDepth = 1
       for (let d = $from.depth; d >= 1; d--) {
         const ancestor = $from.node(d)
@@ -1278,7 +1647,7 @@ function scheduleShowLinkPopover(ctx, isFromPaste) {
   }
 
   const isSwitchingOpenPopover = Boolean(activePopoverCtx)
-  const delay = isSwitchingOpenPopover ? 260 : 150
+  const delay = isSwitchingOpenPopover ? 280 : 320
   popoverHoverOpenTimer = setTimeout(() => {
     if (isRenamingInPopover) return
     if (isNativeLinkPopoverHovered) return
@@ -1330,8 +1699,15 @@ let commentPopoverSessionToken = 0
 let commentHoverOpenTimer = null
 let commentHideTimer = null
 let selectionPillRAF = null
+let selectionPillOpenTimer = null
+let isPointerSelecting = false
 let activeSelectionCommentRange = null
 let activeSelectionAnchorRect = null
+
+const SELECTION_PILL_DELAY_MS = 280
+const COMMENT_HOVER_DELAY_MS = 320
+const DONE_DATE_HOVER_DELAY_MS = 280
+const DONE_DATE_SWITCH_DELAY_MS = 80
 
 function syncSelectionCommentPillLabel() {
   selectionCommentBtnEl.innerHTML = COMMENT_ADD_SVG
@@ -1348,6 +1724,8 @@ syncSelectionCommentPillLabel()
 
 function hideSelectionCommentPill() {
   cancelAnimationFrame(selectionPillRAF)
+  clearTimeout(selectionPillOpenTimer)
+  selectionPillOpenTimer = null
   activeSelectionCommentRange = null
   activeSelectionAnchorRect = null
   selectionCommentPillEl.classList.add('hidden')
@@ -1356,7 +1734,7 @@ function hideSelectionCommentPill() {
 }
 
 function updateSelectionCommentPillNow() {
-  if (isLoadingExternal || isEditingCommentPopover || document.body.classList.contains('is-dragging-block')) {
+  if (isLoadingExternal || isEditingCommentPopover || isPointerSelecting || document.body.classList.contains('is-dragging-block')) {
     hideSelectionCommentPill()
     return
   }
@@ -1393,9 +1771,38 @@ function updateSelectionCommentPillNow() {
   })
 }
 
-function scheduleUpdateSelectionCommentPill() {
+function scheduleUpdateSelectionCommentPill(delayMs = SELECTION_PILL_DELAY_MS) {
   cancelAnimationFrame(selectionPillRAF)
-  selectionPillRAF = requestAnimationFrame(updateSelectionCommentPillNow)
+  clearTimeout(selectionPillOpenTimer)
+  selectionPillOpenTimer = null
+
+  if (isLoadingExternal || isEditingCommentPopover || document.body.classList.contains('is-dragging-block')) {
+    hideSelectionCommentPill()
+    return
+  }
+
+  const { state } = editor
+  const { selection } = state
+  if (!selection || selection.empty || editor.isActive('codeBlock')) {
+    hideSelectionCommentPill()
+    return
+  }
+
+  // 鼠标正在拖拽划选期间先不弹出，等松手后再延迟显示
+  if (isPointerSelecting) {
+    hideSelectionCommentPill()
+    return
+  }
+
+  const delay = Math.max(0, Number(delayMs) || 0)
+  if (delay === 0) {
+    selectionPillRAF = requestAnimationFrame(updateSelectionCommentPillNow)
+  } else {
+    selectionPillOpenTimer = setTimeout(() => {
+      selectionPillOpenTimer = null
+      selectionPillRAF = requestAnimationFrame(updateSelectionCommentPillNow)
+    }, delay)
+  }
 }
 
 selectionCommentPillEl.addEventListener('mousedown', (e) => {
@@ -1648,7 +2055,7 @@ function scheduleShowCommentPopover(ctx) {
     if (ctx.element && (!ctx.element.isConnected || !ctx.element.matches(':hover'))) return
     activeCommentCtx = ctx
     renderCommentViewCard(ctx)
-  }, 130)
+  }, COMMENT_HOVER_DELAY_MS)
 }
 
 function openCommentPopoverEditor(ctx) {
@@ -1773,11 +2180,22 @@ editorRootEl?.addEventListener('mouseout', (e) => {
   scheduleHideLinkPopover(340)
 })
 
-editorRootEl?.addEventListener('mouseup', () => {
-  scheduleUpdateSelectionCommentPill()
+editorRootEl?.addEventListener('mousedown', (e) => {
+  if (e.button === 0) {
+    isPointerSelecting = true
+    hideSelectionCommentPill()
+  }
+})
+
+window.addEventListener('mouseup', () => {
+  if (!isPointerSelecting) return
+  isPointerSelecting = false
+  scheduleUpdateSelectionCommentPill(SELECTION_PILL_DELAY_MS)
 })
 
 let doneDateHoverDot = null
+let doneDatePendingDot = null
+let doneDateOpenTimer = null
 let doneDateHideTimer = null
 
 function getCurrentFontScale() {
@@ -1789,6 +2207,9 @@ function showDoneDateTooltipFor(dotEl) {
   if (!dotEl) return
   const dateStr = dotEl.getAttribute('data-done-date') || ''
   if (!dateStr) return
+  clearTimeout(doneDateOpenTimer)
+  doneDateOpenTimer = null
+  doneDatePendingDot = null
   clearTimeout(doneDateHideTimer)
   doneDateHideTimer = null
   doneDateHoverDot = dotEl
@@ -1805,7 +2226,30 @@ function showDoneDateTooltipFor(dotEl) {
   })
 }
 
+function scheduleShowDoneDateTooltip(dotEl) {
+  if (!dotEl) return
+  if (dotEl === doneDateHoverDot && !doneDateHideTimer) return
+  clearTimeout(doneDateHideTimer)
+  doneDateHideTimer = null
+  clearTimeout(doneDateOpenTimer)
+  doneDatePendingDot = dotEl
+
+  const delay = doneDateHoverDot ? DONE_DATE_SWITCH_DELAY_MS : DONE_DATE_HOVER_DELAY_MS
+  doneDateOpenTimer = setTimeout(() => {
+    doneDateOpenTimer = null
+    if (doneDatePendingDot !== dotEl) return
+    if (!dotEl.isConnected || !dotEl.matches(':hover')) {
+      doneDatePendingDot = null
+      return
+    }
+    showDoneDateTooltipFor(dotEl)
+  }, delay)
+}
+
 function hideDoneDateTooltip(immediate = false) {
+  clearTimeout(doneDateOpenTimer)
+  doneDateOpenTimer = null
+  doneDatePendingDot = null
   clearTimeout(doneDateHideTimer)
   doneDateHideTimer = null
   const dismiss = () => {
@@ -1820,40 +2264,361 @@ function hideDoneDateTooltip(immediate = false) {
   }
 }
 
+let dueDateHoverIcon = null
+let dueDatePendingIcon = null
+let dueDateOpenTimer = null
+let dueDateHideTimer = null
+let activeDuePickerTarget = null // { blockPos, existingFrom, existingTo }
+
+function findDueDateMatchInParagraph(paraNode, paraStartPos) {
+  let found = null
+  paraNode.descendants((child, childOffset) => {
+    if (found || !child.isText || !child.text) return
+    const regex = /(\s*)(?:📅|⏳)\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/g
+    const m = regex.exec(child.text)
+    if (m) {
+      const base = paraStartPos + 1 + childOffset
+      found = {
+        from: base + m.index,
+        to: base + m.index + m[0].length,
+        date: m[2],
+        time: m[3] || '',
+      }
+    }
+  })
+  return found
+}
+
+function findDoneDateStartInParagraph(paraNode, paraStartPos) {
+  let foundPos = null
+  paraNode.descendants((child, childOffset) => {
+    if (foundPos !== null || !child.isText || !child.text) return
+    const m = /(\s*)✅\s*\d{4}-\d{2}-\d{2}/.exec(child.text)
+    if (m) {
+      foundPos = paraStartPos + 1 + childOffset + m.index
+    }
+  })
+  return foundPos
+}
+
+function resolveTargetParagraphForDueDate(preferredPos = null) {
+  const { doc, selection } = editor.state
+  const probePos = typeof preferredPos === 'number'
+    ? Math.min(Math.max(preferredPos, 0), doc.content.size)
+    : selection.from
+  try {
+    const $pos = doc.resolve(probePos)
+    for (let d = $pos.depth; d >= 1; d--) {
+      const n = $pos.node(d)
+      if (n.type.name === 'paragraph') {
+        return { node: n, pos: $pos.before(d) }
+      }
+    }
+  } catch {}
+
+  // 兜底：选文档里最后一个未完成任务的第一段，或最后一个段落
+  let lastOpenTaskPara = null
+  let lastPara = null
+  doc.descendants((node, pos) => {
+    if (node.type.name === 'taskItem' && !node.attrs.checked && node.attrs.status !== 'cancelled') {
+      if (node.firstChild && node.firstChild.type.name === 'paragraph') {
+        lastOpenTaskPara = { node: node.firstChild, pos: pos + 1 }
+      }
+    } else if (node.type.name === 'paragraph') {
+      lastPara = { node, pos }
+    }
+  })
+  return lastOpenTaskPara || lastPara
+}
+
+function showDueDateTooltipFor(iconEl) {
+  if (!iconEl) return
+  const dateStr = iconEl.getAttribute('data-due-date') || ''
+  if (!dateStr) return
+  const timeStr = iconEl.getAttribute('data-due-time') || ''
+  const urgency = iconEl.getAttribute('data-due-urgency') || 'future'
+  clearTimeout(dueDateOpenTimer)
+  dueDateOpenTimer = null
+  dueDatePendingIcon = null
+  clearTimeout(dueDateHideTimer)
+  dueDateHideTimer = null
+  dueDateHoverIcon = iconEl
+  const rect = iconEl.getBoundingClientRect()
+  const scale = getCurrentFontScale()
+  const anchorX = rect.left + 12.5 * scale
+  const anchorY = rect.top + rect.height / 2
+  postToSwift({
+    type: 'dueDateTooltip',
+    visible: true,
+    date: dateStr,
+    time: timeStr,
+    urgency,
+    x: anchorX,
+    y: anchorY,
+  })
+}
+
+function scheduleShowDueDateTooltip(iconEl) {
+  if (!iconEl) return
+  if (iconEl === dueDateHoverIcon && !dueDateHideTimer) return
+  clearTimeout(dueDateHideTimer)
+  dueDateHideTimer = null
+  clearTimeout(dueDateOpenTimer)
+  dueDatePendingIcon = iconEl
+
+  const delay = dueDateHoverIcon ? DONE_DATE_SWITCH_DELAY_MS : DONE_DATE_HOVER_DELAY_MS
+  dueDateOpenTimer = setTimeout(() => {
+    dueDateOpenTimer = null
+    if (dueDatePendingIcon !== iconEl) return
+    if (!iconEl.isConnected || !iconEl.matches(':hover')) {
+      dueDatePendingIcon = null
+      return
+    }
+    showDueDateTooltipFor(iconEl)
+  }, delay)
+}
+
+function hideDueDateTooltip(immediate = false) {
+  clearTimeout(dueDateOpenTimer)
+  dueDateOpenTimer = null
+  dueDatePendingIcon = null
+  clearTimeout(dueDateHideTimer)
+  dueDateHideTimer = null
+  const dismiss = () => {
+    if (!dueDateHoverIcon && !immediate) return
+    dueDateHoverIcon = null
+    postToSwift({ type: 'dueDateTooltip', visible: false })
+  }
+  if (immediate) {
+    dismiss()
+  } else {
+    dueDateHideTimer = setTimeout(dismiss, 55)
+  }
+}
+
+function openDueDatePickerFor(paraInfo, anchorRect) {
+  if (!paraInfo) return
+  hideDueDateTooltip(true)
+  hideDoneDateTooltip(true)
+  const existing = findDueDateMatchInParagraph(paraInfo.node, paraInfo.pos)
+  activeDuePickerTarget = {
+    blockPos: paraInfo.pos,
+    existingFrom: existing ? existing.from : null,
+    existingTo: existing ? existing.to : null,
+  }
+  postToSwift({
+    type: 'dueDatePicker',
+    visible: true,
+    date: existing ? existing.date : '',
+    time: existing ? existing.time : '',
+    hasExisting: Boolean(existing),
+    anchor: anchorRect,
+  })
+}
+
+function openDueDatePickerForCurrentLine() {
+  const target = resolveTargetParagraphForDueDate(editor.state.selection.from)
+  if (!target) return
+  let rect = { left: 120, right: 140, top: 160, bottom: 184, width: 20, height: 24 }
+  try {
+    const coords = editor.view.coordsAtPos(editor.state.selection.from)
+    if (coords) {
+      rect = {
+        left: coords.left,
+        right: coords.right,
+        top: coords.top,
+        bottom: coords.bottom,
+        width: Math.max(4, coords.right - coords.left),
+        height: Math.max(18, coords.bottom - coords.top),
+      }
+    }
+  } catch {}
+  openDueDatePickerFor(target, rect)
+}
+
+function applyDueDateToTarget(dateStr, timeStr) {
+  const cleanDate = String(dateStr || '').trim()
+  const cleanTime = String(timeStr || '').trim()
+  let targetPara = null
+  if (activeDuePickerTarget && typeof activeDuePickerTarget.blockPos === 'number') {
+    const node = editor.state.doc.nodeAt(activeDuePickerTarget.blockPos)
+    if (node && node.type.name === 'paragraph') {
+      targetPara = { node, pos: activeDuePickerTarget.blockPos }
+    }
+  }
+  if (!targetPara) {
+    targetPara = resolveTargetParagraphForDueDate(editor.state.selection.from)
+  }
+  activeDuePickerTarget = null
+  if (!targetPara) return
+
+  const existing = findDueDateMatchInParagraph(targetPara.node, targetPara.pos)
+  const tr = editor.state.tr
+  const hasDate = /^\d{4}-\d{2}-\d{2}$/.test(cleanDate)
+  const hasTime = hasDate && /^\d{2}:\d{2}$/.test(cleanTime)
+  const replacementText = hasDate ? (hasTime ? ` 📅 ${cleanDate} ${cleanTime}` : ` 📅 ${cleanDate}`) : ''
+
+  if (existing) {
+    if (replacementText) {
+      tr.replaceWith(existing.from, existing.to, editor.state.schema.text(replacementText))
+    } else {
+      tr.delete(existing.from, existing.to)
+    }
+  } else if (replacementText) {
+    const doneStart = findDoneDateStartInParagraph(targetPara.node, targetPara.pos)
+    const paraEnd = targetPara.pos + targetPara.node.nodeSize - 1
+    const insertPos = doneStart !== null ? doneStart : paraEnd
+    tr.insert(insertPos, editor.state.schema.text(replacementText))
+  } else {
+    return
+  }
+
+  tr.setMeta('preserveScroll', true)
+  editor.view.dispatch(tr)
+  editor.commands.focus()
+}
+
+function createScheduledTaskInDoc(dateStr, timeStr) {
+  const cleanDate = String(dateStr || '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return
+  const cleanTime = String(timeStr || '').trim()
+  const suffix = /^\d{2}:\d{2}$/.test(cleanTime) ? ` 📅 ${cleanDate} ${cleanTime}` : ` 📅 ${cleanDate}`
+
+  const { state } = editor
+  const { schema, doc } = state
+  const taskItemType = schema.nodes.taskItem
+  const taskListType = schema.nodes.taskList
+  const paragraphType = schema.nodes.paragraph
+  if (!taskItemType || !taskListType || !paragraphType) return
+
+  const newItem = taskItemType.create(
+    { checked: false, status: 'todo' },
+    paragraphType.create(null, schema.text(suffix))
+  )
+
+  const lastChild = doc.lastChild
+  let tr = state.tr
+  let cursorPos = 0
+  if (lastChild && lastChild.type.name === 'taskList') {
+    const insertPos = doc.content.size - 1
+    tr.insert(insertPos, newItem)
+    // newItem 起始在 insertPos，paragraph 在 insertPos + 1，内容开头在 insertPos + 2
+    cursorPos = insertPos + 2
+  } else {
+    const insertPos = doc.content.size
+    const newList = taskListType.create(null, newItem)
+    tr.insert(insertPos, newList)
+    // newList(+0) -> taskItem(+1) -> paragraph(+2) -> text start(+3)
+    cursorPos = insertPos + 3
+  }
+
+  try {
+    tr.setSelection(TextSelection.create(tr.doc, cursorPos))
+  } catch {}
+  editor.view.dispatch(tr)
+  editor.commands.focus()
+  requestAnimationFrame(() => ensureCaretVisible(editor))
+}
+
 editorRootEl?.addEventListener('mouseover', (e) => {
   const dot = e.target instanceof Element ? e.target.closest('.obsidian-done-dot') : null
-  if (dot && dot !== doneDateHoverDot) {
-    showDoneDateTooltipFor(dot)
+  if (dot && dot !== doneDateHoverDot && dot !== doneDatePendingDot) {
+    hideDueDateTooltip(true)
+    scheduleShowDoneDateTooltip(dot)
+    return
+  }
+  const dueIcon = e.target instanceof Element ? e.target.closest('.obsidian-due-icon') : null
+  if (dueIcon && dueIcon !== dueDateHoverIcon && dueIcon !== dueDatePendingIcon) {
+    hideDoneDateTooltip(true)
+    scheduleShowDueDateTooltip(dueIcon)
   }
 })
 
 editorRootEl?.addEventListener('mouseout', (e) => {
-  if (!doneDateHoverDot) return
   const leavingDot = e.target instanceof Element ? e.target.closest('.obsidian-done-dot') : null
-  if (leavingDot !== doneDateHoverDot) return
-  const nextDot = e.relatedTarget instanceof Element ? e.relatedTarget.closest('.obsidian-done-dot') : null
-  if (nextDot === doneDateHoverDot) return
-  if (nextDot) {
-    showDoneDateTooltipFor(nextDot)
-  } else {
-    hideDoneDateTooltip(false)
+  if (leavingDot) {
+    const nextDot = e.relatedTarget instanceof Element ? e.relatedTarget.closest('.obsidian-done-dot') : null
+    if (nextDot !== leavingDot) {
+      if (leavingDot === doneDatePendingDot) {
+        clearTimeout(doneDateOpenTimer)
+        doneDateOpenTimer = null
+        doneDatePendingDot = null
+      }
+      if (nextDot) {
+        scheduleShowDoneDateTooltip(nextDot)
+      } else if (leavingDot === doneDateHoverDot) {
+        hideDoneDateTooltip(false)
+      }
+    }
+    return
+  }
+
+  const leavingDue = e.target instanceof Element ? e.target.closest('.obsidian-due-icon') : null
+  if (!leavingDue) return
+  const nextDue = e.relatedTarget instanceof Element ? e.relatedTarget.closest('.obsidian-due-icon') : null
+  if (nextDue === leavingDue) return
+
+  if (leavingDue === dueDatePendingIcon) {
+    clearTimeout(dueDateOpenTimer)
+    dueDateOpenTimer = null
+    dueDatePendingIcon = null
+  }
+  if (nextDue) {
+    scheduleShowDueDateTooltip(nextDue)
+  } else if (leavingDue === dueDateHoverIcon) {
+    hideDueDateTooltip(false)
   }
 })
 
+editorRootEl?.addEventListener('mousedown', (e) => {
+  const dueIcon = e.target instanceof Element ? e.target.closest('.obsidian-due-icon') : null
+  if (!dueIcon) return
+  e.preventDefault()
+  e.stopPropagation()
+})
+
+editorRootEl?.addEventListener('click', (e) => {
+  const dueIcon = e.target instanceof Element ? e.target.closest('.obsidian-due-icon') : null
+  if (!dueIcon) return
+  e.preventDefault()
+  e.stopPropagation()
+  const fromRaw = Number(dueIcon.getAttribute('data-due-from'))
+  const target = resolveTargetParagraphForDueDate(Number.isFinite(fromRaw) ? fromRaw : null)
+  const r = dueIcon.getBoundingClientRect()
+  openDueDatePickerFor(target, {
+    left: r.left,
+    right: r.right,
+    top: r.top,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  })
+})
+
 editorRootEl?.addEventListener('pointerdown', () => {
-  if (doneDateHoverDot) hideDoneDateTooltip(true)
+  if (doneDateHoverDot || doneDatePendingDot) hideDoneDateTooltip(true)
+  if (dueDateHoverIcon || dueDatePendingIcon) hideDueDateTooltip(true)
 })
 
 document.addEventListener('mouseleave', () => {
-  if (doneDateHoverDot) hideDoneDateTooltip(true)
+  if (doneDateHoverDot || doneDatePendingDot) hideDoneDateTooltip(true)
+  if (dueDateHoverIcon || dueDatePendingIcon) hideDueDateTooltip(true)
 })
 
 window.addEventListener('blur', () => {
-  if (doneDateHoverDot) hideDoneDateTooltip(true)
+  isPointerSelecting = false
+  if (doneDateHoverDot || doneDatePendingDot) hideDoneDateTooltip(true)
+  if (dueDateHoverIcon || dueDatePendingIcon) hideDueDateTooltip(true)
 })
 
 const onViewportScroll = () => {
-  if (doneDateHoverDot) hideDoneDateTooltip(true)
+  if (!isProgrammaticCaretScroll) {
+    markUserScrollIntent()
+  }
+  clearTimeout(popoverHoverOpenTimer)
+  clearTimeout(commentHoverOpenTimer)
+  if (doneDateHoverDot || doneDatePendingDot) hideDoneDateTooltip(true)
+  if (dueDateHoverIcon || dueDatePendingIcon) hideDueDateTooltip(true)
   if (activePopoverCtx) hideLinkPopover()
   if (activeCommentCtx && !isEditingCommentPopover) hideCommentPopover()
   if (slashMenuState.open) closeSlashMenu({ restoreFocus: false })
@@ -1861,7 +2626,10 @@ const onViewportScroll = () => {
   hideSelectionCommentPill()
   updateScrollEdgeFades()
 }
+scrollViewportEl?.addEventListener('wheel', markUserScrollIntent, { passive: true })
+scrollViewportEl?.addEventListener('touchmove', markUserScrollIntent, { passive: true })
 scrollViewportEl?.addEventListener('scroll', onViewportScroll, { passive: true })
+window.addEventListener('wheel', markUserScrollIntent, { passive: true })
 window.addEventListener('scroll', onViewportScroll, { passive: true })
 window.addEventListener('resize', updateScrollEdgeFades, { passive: true })
 requestAnimationFrame(updateScrollEdgeFades)
@@ -1915,6 +2683,7 @@ document.addEventListener('keydown', (e) => {
       e.key === 'Delete' ||
       e.key.length === 1)
   ) {
+    lastUserScrollIntentAt = 0
     lastKeyboardScrollIntentAt = Date.now()
     if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp') {
       ensureCaretVisible(editor)
@@ -2030,6 +2799,15 @@ function getSlashCommandCatalog() {
       keywords: 'bullet ul list 无序 列表 项目符号',
     },
     {
+      id: 'toggleList',
+      group: 'turnInto',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3.2 4.8L6.8 8L3.2 11.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.8 8H13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
+      isSvg: true,
+      label: tEditor('折叠列表', 'Toggle List'),
+      hint: '▸',
+      keywords: 'toggle collapse fold list 折叠 折叠列表 收起 展开',
+    },
+    {
       id: 'orderedList',
       group: 'turnInto',
       icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.6 4.8H4.1V2.6L2.7 3.2M2.5 8.8H4.3M2.6 12.6H4.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.8 4.2H13.5M6.8 8H13.5M6.8 11.8H13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>`,
@@ -2082,6 +2860,15 @@ function getSlashCommandCatalog() {
       label: tEditor('插入表格', 'Table'),
       hint: '3×2',
       keywords: 'table grid sheet 表格',
+    },
+    {
+      id: 'dueDate',
+      group: 'insert',
+      icon: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="3.2" width="11.6" height="10.4" rx="2.4" stroke="currentColor" stroke-width="1.3"/><path d="M5.2 2V4.2M10.8 2V4.2M2.2 6.4H13.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="10.3" cy="9.9" r="1.45" fill="currentColor"/></svg>`,
+      isSvg: true,
+      label: tEditor('定时 / 截止日期', 'Schedule / Due Date'),
+      hint: '📅',
+      keywords: 'due deadline schedule remind timer alarm calendar date time 定时 提醒 截止 日期 计划 明天 日历',
     },
     {
       id: 'date',
@@ -2509,6 +3296,36 @@ function executeSlashCommand(item) {
         editor.chain().focus().toggleBulletList().run()
       }
       break
+    case 'toggleList': {
+      const insertPos = editor.state.selection.from
+      editor.chain().focus().insertContent({
+        type: 'bulletList',
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph' },
+              {
+                type: 'bulletList',
+                content: [
+                  {
+                    type: 'listItem',
+                    content: [{ type: 'paragraph' }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }).run()
+      try {
+        const targetPos = Math.min(insertPos + 2, editor.state.doc.content.size)
+        const tr = editor.state.tr.setSelection(TextSelection.near(editor.state.doc.resolve(targetPos)))
+        tr.setMeta('preserveScroll', true)
+        editor.view.dispatch(tr)
+      } catch {}
+      break
+    }
     case 'orderedList':
       if (!editor.isActive('orderedList')) {
         editor.chain().focus().toggleOrderedList().run()
@@ -2532,6 +3349,9 @@ function executeSlashCommand(item) {
       break
     case 'table':
       insertSimpleMarkdownTable()
+      break
+    case 'dueDate':
+      openDueDatePickerForCurrentLine()
       break
     case 'date':
       editor.chain().focus().insertContent(formatTodayDateString()).run()
@@ -3704,22 +4524,41 @@ editorRootEl?.addEventListener('click', (e) => {
   }
 }, true)
 
-function setPageFolded(folded) {
+function setPageFolded(folded, animate = false) {
+  const nextFolded = Boolean(folded)
+  if (!headerRowEl || !editorRootEl) {
+    isPageFolded = nextFolded
+    return
+  }
+
+  cancelFoldAnimationFor(headerRowEl)
   const wasFolded = isPageFolded
-  isPageFolded = Boolean(folded)
-  headerRowEl?.classList.toggle('is-folded', isPageFolded)
-  editorRootEl?.classList.toggle('page-folded-hidden', isPageFolded)
-  if (wasFolded && !isPageFolded && editorRootEl) {
+  isPageFolded = nextFolded
+  headerRowEl.classList.toggle('is-folded', isPageFolded)
+
+  if (!animate || wasFolded === isPageFolded) {
     editorRootEl.classList.remove('page-unfolding')
-    void editorRootEl.offsetWidth
-    editorRootEl.classList.add('page-unfolding')
+    editorRootEl.classList.toggle('page-folded-hidden', isPageFolded)
+    return
+  }
+
+  if (isPageFolded) {
+    editorRootEl.classList.remove('page-unfolding')
+    animatePageFadeFold(headerRowEl, editorRootEl, true, () => {
+      if (isPageFolded) {
+        editorRootEl.classList.add('page-folded-hidden')
+      }
+    })
+  } else {
+    editorRootEl.classList.remove('page-folded-hidden', 'page-unfolding')
+    animatePageFadeFold(headerRowEl, editorRootEl, false)
   }
 }
 
 headerFoldBtnEl?.addEventListener('click', (e) => {
   e.preventDefault()
   e.stopPropagation()
-  setPageFolded(!isPageFolded)
+  setPageFolded(!isPageFolded, true)
 })
 
 function docStartsWithH1(doc) {
@@ -3757,6 +4596,7 @@ function syncHeaderTitleFromDoc(doc, resetFold) {
 }
 
 let pendingCalendarJump = null
+let pendingLineJump = null
 let pendingAnchorJump = null
 let loadMarkdownScrollRAF = null
 let calendarHighlightTimer = null
@@ -4100,6 +4940,143 @@ function performJumpToTask(payload) {
   })
 }
 
+function normalizeLineMatchText(raw) {
+  return String(raw || '')
+    .replace(/✅\s*\d{4}-\d{2}-\d{2}/g, '')
+    .replace(/(?:➕|📅|⏳)\s*\d{4}-\d{2}-\d{2}/g, '')
+    .replace(/[⏫🔼🔽🔺]/g, '')
+    .replace(/%%[\s\S]+?%%/g, '')
+    .replace(/\s*\^[A-Za-z0-9-]+$/g, '')
+    .replace(/\*\*([^\n]+?)\*\*/g, '$1')
+    .replace(/__([^\n]+?)__/g, '$1')
+    .replace(/~~([^\n]+?)~~/g, '$1')
+    .replace(/==([^\n]+?)==/g, '$1')
+    .replace(/`([^`\n]+?)`/g, '$1')
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/\[([^\]]+)\]\([^\)]+\)(?=[^\s,.;:!?，。；：！？、）\)\]])/g, '$1 ')
+    .replace(/\[([^\]]+)\]\([^\)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function performJumpToLine(payload) {
+  if (!payload) return
+  const targetClean = normalizeLineMatchText(payload.text || '')
+  const targetLower = targetClean.toLowerCase()
+  const targetLineIndex = typeof payload.lineIndex === 'number' ? payload.lineIndex : null
+
+  if (isPageFolded) {
+    setPageFolded(false)
+  }
+
+  const candidates = []
+  let blockIndex = 0
+  editor.state.doc.descendants((node, pos) => {
+    if (!node.isTextblock) return
+    if (node.type.name === 'codeBlock') return false
+    const cleanText = normalizeLineMatchText(node.textContent || '')
+    if (cleanText.length < 1) {
+      blockIndex += 1
+      return
+    }
+    candidates.push({
+      pos,
+      node,
+      blockIndex,
+      cleanText,
+      lower: cleanText.toLowerCase(),
+    })
+    blockIndex += 1
+  })
+
+  if (candidates.length === 0) return
+
+  let matched = null
+  if (targetLower) {
+    const exactHits = candidates.filter((c) => c.lower === targetLower)
+    if (exactHits.length === 1) {
+      matched = exactHits[0]
+    } else if (exactHits.length > 1) {
+      if (targetLineIndex !== null) {
+        exactHits.sort((a, b) => Math.abs(a.blockIndex - targetLineIndex) - Math.abs(b.blockIndex - targetLineIndex))
+      }
+      matched = exactHits[0]
+    } else {
+      const fuzzyHits = candidates.filter((c) => c.lower.includes(targetLower) || targetLower.includes(c.lower))
+      if (fuzzyHits.length > 0) {
+        fuzzyHits.sort((a, b) => {
+          const lenDiffA = Math.abs(a.lower.length - targetLower.length)
+          const lenDiffB = Math.abs(b.lower.length - targetLower.length)
+          if (lenDiffA !== lenDiffB) return lenDiffA - lenDiffB
+          if (targetLineIndex !== null) {
+            return Math.abs(a.blockIndex - targetLineIndex) - Math.abs(b.blockIndex - targetLineIndex)
+          }
+          return 0
+        })
+        matched = fuzzyHits[0]
+      }
+    }
+  }
+
+  if (!matched && targetLineIndex !== null) {
+    matched = candidates.reduce((best, cur) => {
+      if (!best) return cur
+      return Math.abs(cur.blockIndex - targetLineIndex) < Math.abs(best.blockIndex - targetLineIndex) ? cur : best
+    }, null)
+  }
+
+  if (!matched) return
+
+  unfoldHeadingsContainingPos(matched.pos)
+
+  const liveNode = editor.state.doc.nodeAt(matched.pos)
+  const nodeSize = liveNode ? liveNode.nodeSize : matched.node.nodeSize
+  const highlightFrom = matched.pos
+  const highlightTo = matched.pos + nodeSize
+  const caretPos = Math.min(Math.max(matched.pos + nodeSize - 1, matched.pos + 1), editor.state.doc.content.size)
+
+  try {
+    const tr = editor.state.tr.setSelection(
+      TextSelection.near(editor.state.doc.resolve(caretPos), -1)
+    )
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+  } catch {}
+  editor.commands.focus()
+  flashCalendarJumpNode(highlightFrom, highlightTo)
+
+  requestAnimationFrame(() => {
+    let targetEl = null
+    try {
+      const domPos = editor.view.domAtPos(caretPos)
+      const baseEl = domPos?.node instanceof Element ? domPos.node : domPos?.node?.parentElement
+      if (baseEl) {
+        targetEl = baseEl.closest('.foldable-heading-row, p, h1, h2, h3, h4, h5, h6, li, blockquote') || baseEl
+      }
+    } catch {}
+    let rect = targetEl ? targetEl.getBoundingClientRect() : null
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      try {
+        const coords = editor.view.coordsAtPos(caretPos)
+        if (coords) {
+          rect = { top: coords.top, bottom: coords.bottom, height: coords.bottom - coords.top }
+        }
+      } catch {}
+    }
+    if (rect) {
+      const desiredTop = Math.max(88, Math.round(window.innerHeight * 0.30))
+      const nextTop = Math.max(0, getScrollTop() + rect.top - desiredTop)
+      if (scrollViewportEl) {
+        scrollViewportEl.scrollTo({ top: nextTop, behavior: 'smooth' })
+      } else {
+        window.scrollTo({ top: nextTop, behavior: 'smooth' })
+      }
+      requestAnimationFrame(updateScrollEdgeFades)
+    }
+  })
+}
+
 window.ObsidianEditor = {
   loadMarkdown(markdown, noteTitle, anchorKind, anchorValue) {
     hideDoneDateTooltip(true)
@@ -4109,6 +5086,7 @@ window.ObsidianEditor = {
     cancelAnimationFrame(loadMarkdownScrollRAF)
     loadMarkdownScrollRAF = null
     pendingCalendarJump = null
+    pendingLineJump = null
     pendingAnchorJump = anchorKind && anchorValue ? { kind: String(anchorKind), value: String(anchorValue) } : null
     hideLinkPopover()
     hideCommentPopover()
@@ -4122,6 +5100,7 @@ window.ObsidianEditor = {
       const html = markdownToHtml(markdown || '')
       editorRootEl?.classList.add('note-entering')
       editor.commands.setContent(html, false)
+      setFoldableListNoteKey(editor, currentNoteTitle)
       syncHeaderTitleFromDoc(editor.state.doc, true)
       // 若文档最末尾是书签卡片或图片，静默补一个空段，避免末尾点击出现横线光标
       if (editor.state.doc.lastChild && editor.state.doc.lastChild.type.name === 'linkBookmark') {
@@ -4135,8 +5114,14 @@ window.ObsidianEditor = {
         if (pendingCalendarJump) {
           const jumpPayload = pendingCalendarJump
           pendingCalendarJump = null
+          pendingLineJump = null
           pendingAnchorJump = null
           performJumpToTask(jumpPayload)
+        } else if (pendingLineJump) {
+          const linePayload = pendingLineJump
+          pendingLineJump = null
+          pendingAnchorJump = null
+          performJumpToLine(linePayload)
         } else if (pendingAnchorJump) {
           const anchorPayload = pendingAnchorJump
           pendingAnchorJump = null
@@ -4145,6 +5130,18 @@ window.ObsidianEditor = {
           setScrollTop(0)
         }
         updateScrollEdgeFades()
+        const existingFind = searchHighlightKey.getState(editor.state)
+        if (existingFind && existingFind.query) {
+          const refreshTr = editor.state.tr
+          refreshTr.setMeta(searchHighlightKey, { type: 'refresh', preferredIndex: 0 })
+          refreshTr.setMeta('preserveScroll', true)
+          editor.view.dispatch(refreshTr)
+          const updated = searchHighlightKey.getState(editor.state)
+          notifySwiftFindState(updated)
+          if (updated && updated.activeIndex >= 0 && updated.matches[updated.activeIndex]) {
+            scrollToActiveSearchMatch(updated.matches[updated.activeIndex], false)
+          }
+        }
       })
       lastEmittedMarkdown = docToMarkdown(editor.state.doc)
       postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
@@ -4235,6 +5232,7 @@ window.ObsidianEditor = {
 
   scrollToTop() {
     pendingCalendarJump = null
+    pendingLineJump = null
     if (isPageFolded) {
       setPageFolded(false)
     }
@@ -4249,11 +5247,22 @@ window.ObsidianEditor = {
 
   jumpToTask(payload) {
     if (!payload) return
+    pendingLineJump = null
     if (loadMarkdownScrollRAF !== null) {
       pendingCalendarJump = payload
       return
     }
     performJumpToTask(payload)
+  },
+
+  jumpToLine(payload) {
+    if (!payload) return
+    pendingCalendarJump = null
+    if (loadMarkdownScrollRAF !== null) {
+      pendingLineJump = payload
+      return
+    }
+    performJumpToLine(payload)
   },
 
   receiveLinkMetadata(meta) {
@@ -4301,7 +5310,121 @@ window.ObsidianEditor = {
 
   setHideCompletedTasks(hidden) {
     document.body.classList.toggle('hide-completed-tasks', Boolean(hidden))
+    const findState = searchHighlightKey.getState(editor.state)
+    if (findState && findState.query) {
+      const tr = editor.state.tr
+      tr.setMeta(searchHighlightKey, { type: 'refresh' })
+      tr.setMeta('preserveScroll', true)
+      editor.view.dispatch(tr)
+    }
     requestAnimationFrame(updateScrollEdgeFades)
+  },
+
+  setFindQuery(query, autoScroll = true) {
+    const tr = editor.state.tr
+    tr.setMeta(searchHighlightKey, { type: 'setQuery', query: String(query || '') })
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+    const nextState = searchHighlightKey.getState(editor.state)
+    notifySwiftFindState(nextState)
+    if (autoScroll && nextState && nextState.activeIndex >= 0 && nextState.matches[nextState.activeIndex]) {
+      scrollToActiveSearchMatch(nextState.matches[nextState.activeIndex], true)
+    }
+  },
+
+  findNext() {
+    const tr = editor.state.tr
+    tr.setMeta(searchHighlightKey, { type: 'step', delta: 1 })
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+    const nextState = searchHighlightKey.getState(editor.state)
+    notifySwiftFindState(nextState)
+    if (nextState && nextState.activeIndex >= 0 && nextState.matches[nextState.activeIndex]) {
+      scrollToActiveSearchMatch(nextState.matches[nextState.activeIndex], true)
+    }
+  },
+
+  findPrevious() {
+    const tr = editor.state.tr
+    tr.setMeta(searchHighlightKey, { type: 'step', delta: -1 })
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+    const nextState = searchHighlightKey.getState(editor.state)
+    notifySwiftFindState(nextState)
+    if (nextState && nextState.activeIndex >= 0 && nextState.matches[nextState.activeIndex]) {
+      scrollToActiveSearchMatch(nextState.matches[nextState.activeIndex], true)
+    }
+  },
+
+  replaceCurrentMatch(replacement) {
+    const currentState = searchHighlightKey.getState(editor.state)
+    if (!currentState || !currentState.query || currentState.matches.length === 0 || currentState.activeIndex < 0) {
+      return false
+    }
+    const target = currentState.matches[currentState.activeIndex]
+    if (!target) return false
+    const replaceStr = String(replacement ?? '')
+    const prevIdx = currentState.activeIndex
+    const tr = editor.state.tr
+    tr.insertText(replaceStr, target.from, target.to)
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+
+    // 若替换后新文本仍包含旧搜索词，跳过当前项到下一处；否则保持同索引即自然落到下一个匹配
+    const afterState = searchHighlightKey.getState(editor.state)
+    if (afterState && afterState.matches.length > 0) {
+      const nextPreferred = replaceStr.toLowerCase().includes(currentState.query.toLowerCase())
+        ? (prevIdx + 1) % afterState.matches.length
+        : prevIdx % afterState.matches.length
+      const syncTr = editor.state.tr
+      syncTr.setMeta(searchHighlightKey, { type: 'refresh', preferredIndex: nextPreferred })
+      syncTr.setMeta('preserveScroll', true)
+      editor.view.dispatch(syncTr)
+      const finalState = searchHighlightKey.getState(editor.state)
+      notifySwiftFindState(finalState)
+      if (finalState && finalState.activeIndex >= 0 && finalState.matches[finalState.activeIndex]) {
+        scrollToActiveSearchMatch(finalState.matches[finalState.activeIndex], true)
+      }
+    } else {
+      notifySwiftFindState(afterState)
+    }
+    return true
+  },
+
+  replaceAllMatches(replacement) {
+    const currentState = searchHighlightKey.getState(editor.state)
+    if (!currentState || !currentState.query || currentState.matches.length === 0) {
+      return 0
+    }
+    const replaceStr = String(replacement ?? '')
+    const count = currentState.matches.length
+    const tr = editor.state.tr
+    for (let i = count - 1; i >= 0; i--) {
+      const m = currentState.matches[i]
+      tr.insertText(replaceStr, m.from, m.to)
+    }
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+    const afterState = searchHighlightKey.getState(editor.state)
+    notifySwiftFindState(afterState)
+    return count
+  },
+
+  clearFind() {
+    lastPostedFindStateKey = '0:-1'
+    const tr = editor.state.tr
+    tr.setMeta(searchHighlightKey, { type: 'clear' })
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+    postToSwift({ type: 'findStateChanged', total: 0, current: -1 })
+  },
+
+  getSelectedTextForFind() {
+    const { selection, doc } = editor.state
+    if (!selection || selection.empty) return ''
+    const selected = doc.textBetween(selection.from, selection.to, '\n', '').trim()
+    if (!selected || selected.includes('\n') || selected.length > 120) return ''
+    return selected
   },
 
   autoSpaceCJK() {
@@ -4374,6 +5497,7 @@ window.ObsidianEditor = {
       renderSlashMenuList()
     }
     refreshCodeBlockLocaleLabels()
+    refreshTaskStatusLocaleLabels()
     const tr = editor.view.state.tr
     tr.setMeta('preserveScroll', true)
     editor.view.dispatch(tr)
@@ -4661,6 +5785,29 @@ window.ObsidianEditor = {
     }
   },
 
+  applyDueDate(dateStr, timeStr) {
+    applyDueDateToTarget(dateStr, timeStr)
+  },
+
+  createScheduledTask(dateStr, timeStr) {
+    createScheduledTaskInDoc(dateStr, timeStr)
+  },
+
+  closeDueDatePicker(restoreFocus = true) {
+    activeDuePickerTarget = null
+    if (restoreFocus) {
+      editor.commands.focus()
+    }
+  },
+
+  refreshDueUrgency() {
+    if (!editor || editor.isDestroyed) return
+    const tr = editor.state.tr
+    tr.setMeta('refreshDueUrgency', true)
+    tr.setMeta('preserveScroll', true)
+    editor.view.dispatch(tr)
+  },
+
   execCommand(cmd, value) {
     const chain = editor.chain().focus()
     switch (cmd) {
@@ -4760,7 +5907,12 @@ function getStyleElementAtCaret(pos) {
     const domPos = editor.view.domAtPos(pos)
     let el = domPos?.node instanceof Element ? domPos.node : domPos?.node?.parentElement
     while (el && el !== editorRootEl) {
-      if (el.classList?.contains('obsidian-done-source') || el.classList?.contains('obsidian-done-dot')) {
+      if (
+        el.classList?.contains('obsidian-done-source') ||
+        el.classList?.contains('obsidian-done-dot') ||
+        el.classList?.contains('obsidian-due-source') ||
+        el.classList?.contains('obsidian-due-icon')
+      ) {
         el = el.parentElement
         continue
       }
@@ -4778,7 +5930,7 @@ function isCaretRightAfterDoneDot(selection) {
   try {
     const { $from } = selection
     const textBefore = $from.parent.textBetween(0, $from.parentOffset, '\uFFFC', '\uFFFC')
-    return /✅\s*\d{4}-\d{2}-\d{2}$/.test(textBefore)
+    return /(?:✅\s*\d{4}-\d{2}-\d{2}|(?:📅|⏳)\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)$/.test(textBefore)
   } catch {
     return false
   }

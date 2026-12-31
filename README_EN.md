@@ -8,10 +8,10 @@
 
 <p><b>A floating local Markdown notebook &amp; to-do window for macOS that reads and writes your Obsidian <code>.md</code> files directly.</b></p>
 
-<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.1-6E56CF?style=flat" alt="v0.8.1" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
+<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.5-6E56CF?style=flat" alt="v0.8.5" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
 
 <p>
-  <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-download-en-dark.svg" /><img src="assets/btn-download-en-light.svg" alt="Download macOS v0.8.1 Universal" height="42" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-releases-en-dark.svg" /><img src="assets/btn-releases-en-light.svg" alt="All Releases" height="42" /></picture></a>
+  <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-download-en-dark.svg" /><img src="assets/btn-download-en-light.svg" alt="Download macOS v0.8.5 Universal" height="42" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-releases-en-dark.svg" /><img src="assets/btn-releases-en-light.svg" alt="All Releases" height="42" /></picture></a>
 </p>
 
 <br />
@@ -74,24 +74,30 @@ WYSIWYG editing directly on top of your local `.md` files—no proprietary datab
   <img src="assets/preview-link-menu.png" alt="Native Liquid Glass Link Mode Switcher" width="46%" />
 </p>
 
-### 4. Two-Way Task Sync, Compact Green Dots & Header Calendar
-- **Obsidian Tasks Compatible**: Checking `- [ ]` writes `✅ YYYY-MM-DD` automatically to your `.md` file while rendering visually as a clean trailing green dot (hover to inspect the date). Toggle hiding completed tasks anytime via `⌘K`.
-- **Header Task & Daily Note Calendar**: Click the centered header title to open a Liquid Glass monthly calendar showing **notes** (orange), **added/due** (blue), and **completed** (green) dots. Click any note to open it, or click any task to unfold headings and scroll directly to the exact task row.
+### 4. Multi-State Tasks, Due-Date Picker & Header Calendar
+- **5 Circular Task States (Obsidian Standard)**: Supports todo `[ ]`, in-progress `[/]`, important `[!]`, done `[x]`, and canceled `[-]`. Completed tasks write `✅ YYYY-MM-DD` while rendering a clean trailing green dot, and can be hidden anytime via `⌘K`.
+- **Liquid Glass Due-Date Picker & Active Reminders**: Trigger the native Liquid Glass date/time picker via `/` or clicking any trailing calendar icon (with quick date pills and time presets). Trailing calendar icons color-code urgency and trigger native top-right Liquid Glass reminders on schedule.
+- **Header Task & Daily Note Change Calendar**: Click the centered header title for a monthly Liquid Glass calendar with orange (notes), blue (added/due), and green (completed) dots—expand per-note line changes and jump directly to any task or edited line.
 
 <p align="center">
-  <img src="assets/preview-calendar.png" alt="Header Task and Daily Note Calendar" width="48%" />
+  <img src="assets/preview-due-picker.png" alt="Native Liquid Glass Due-Date and Time Picker" width="46%" />
+  &nbsp;&nbsp;
+  <img src="assets/preview-calendar.png" alt="Header Task, Daily Note and Line-Change Calendar" width="46%" />
 </p>
 
-### 5. Global Hotkey, Multi-Window & Native Command Palette
-- **Menu Bar App**: Stays out of your Dock. Press `⌥N` to pop up always-on-top, press again to hide without quitting.
-- **Detachable Windows**: Press `⇧⌘N` to open any note in its own floating window, with live cross-window sync on renames and link rewrites.
-- **Command Palette & Switcher**: Press `⌘K` to create today's note, rename notes, hide completed tasks, auto-space CJK/Latin, scale fonts (`100% / 120% / 150%`), switch appearance, or toggle **English / 简体中文** live. Press `⌘P` to search pinned and folder notes.
-- **Everyday Polish**: Smooth top/bottom scroll edge fade, Apple Intelligence Writing Tools on macOS 15.2+, and built-in update checks.
+### 5. `⌘F` Liquid Glass Find, Multi-Window & Command Palette
+- **In-Note Find & Full-Text Note Search**: Press `⌘F` for a floating Liquid Glass find/replace bar with live match counters and dual-tone highlights; press `⌘P` for full-text search across note titles and body content with highlighted snippets.
+- **Menu Bar App & Auto-Size Pill**: Stays out of your Dock (`⌥N` to show/hide). Supports smooth 4-edge/4-corner resizing plus a bottom hover `Auto-size` pill to fit document height in one click.
+- **Detachable Windows & Command Palette**: `⇧⌘N` detaches any note with cross-window sync; `⌘K` controls daily notes, renaming, hiding completed tasks, CJK auto-spacing, font scaling, appearance, and live **English / 简体中文** switching—plus foldable lists and Apple Intelligence Writing Tools on macOS 15.2+.
+
+<p align="center">
+  <img src="assets/preview-find.png" alt="In-Note Floating Liquid Glass Find Bar" width="48%" />
+</p>
 
 <p align="center">
   <img src="assets/preview-command.png" alt="Native Liquid Glass Command Palette" width="46%" />
   &nbsp;&nbsp;
-  <img src="assets/preview-notes.png" alt="Pinned & Folder Notes Switcher" width="46%" />
+  <img src="assets/preview-notes.png" alt="Pinned & Folder Notes Full-Text Switcher" width="46%" />
 </p>
 
 ---
@@ -105,7 +111,7 @@ WYSIWYG editing directly on top of your local `.md` files—no proprietary datab
 | **Language** | Follows system language (**English / 简体中文**), switchable live via `⌘K` or menu bar |
 
 ### Download Prebuilt App (Recommended)
-1. Download `ObsidianNotes-v0.8.1-macOS-Universal.dmg` from [Releases](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) and open it.
+1. Download `ObsidianNotes-v0.8.5-macOS-Universal.dmg` from [Releases](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) and open it.
 2. Drag `ObsidianNotes.app` into `Applications`.
 3. If macOS blocks first launch, run `xattr -cr /Applications/ObsidianNotes.app` in Terminal.
 4. Complete the 3-step onboarding flow to choose your Obsidian folder and pin your notes.
@@ -138,7 +144,8 @@ cd ObsidianNotes
 | :--- | :--- |
 | `⌥ N` (customizable) | Global show (always-on-top) / hide |
 | `⌘ K` | Command palette |
-| `⌘ P` | Search & switch pinned notes |
+| `⌘ P` | Search notes (titles & full-text body search) |
+| `⌘ F` | Floating Liquid Glass find & replace bar |
 | `⌘ N` | Create today's dated `.md` note |
 | `⌘ O` | Pin existing `.md` notes |
 | `⇧ ⌘ P` | Toggle always-on-top |
@@ -155,22 +162,20 @@ cd ObsidianNotes
 
 ---
 
-## What's New in v0.8.1
+## What's New in v0.8.5
 
 > Full release history: [CHANGELOG.md](./CHANGELOG.md)
 
 ### New Features
-- **Notion-Style `/` & `⌘/` Slash Command Menu**: Type `/` or press `⌘/` to open a native Liquid Glass menu for converting blocks, inserting tables/images/dates/dividers, and running line actions (comment, duplicate, delete).
-- **Vault-Wide Obsidian Wikilinks, Anchor Jumps & History**: Type `@`, `[[`, or press `⌘L` to search notes across your Obsidian vault and drill into `#headings` or `^blocks`; link selected text directly, `Option+Click` to open in a detached window, navigate with `⌘[` / `⌘]`, manage links on hover, and keep trailing `^blockId` markers invisible yet lossless on disk.
-- **Inline Note Renaming with Vault-Wide Link Sync**: Edit the note header title directly (or via `⌘K`) to rename the `.md` file without losing cursor focus, automatically updating `[[wikilinks]]` and relative Markdown links across your vault and syncing open windows.
-- **Native Liquid Glass Popovers Across the App**: Upgraded all 6 in-editor popovers plus the command palette, note switcher, calendar, sheets, and updater overlay to native SwiftUI Liquid Glass (`macOS 26+` `.glassEffect` with translucent blur fallback on `macOS 14–15`).
-- **Precise Task Jump from Calendar**: Clicking a task in the header calendar opens its source note, unfolds enclosing headings, scrolls smoothly to the exact task row, and highlights it briefly.
+- **5-State Circular Task Checkboxes**: Native Obsidian syntax support for todo `[ ]`, in-progress `[/]`, important `[!]`, done `[x]`, and canceled `[-]`.
+- **Liquid Glass Due-Date Picker & Active Reminders**: Pick dates and exact times from `/` or any trailing calendar icon; color-coded urgency icons and top-right native Liquid Glass reminders when due.
+- **`⌘F` Liquid Glass Find & Replace + `⌘P` Full-Text Search**: In-note floating find/replace bar with live counters and dual highlights, plus full-text body search with snippet highlights in `⌘P`.
+- **Daily Line-Change Drilldown in Calendar**: Expand per-note daily additions and edits inside the calendar and jump directly to the edited line.
+- **Foldable Lists + Smooth Window Resizing & `Auto-size` Pill**: Persistent Notion-style foldable indented lists with smooth animations, 4-edge/4-corner window resizing, and a bottom hover `Auto-size` pill.
 
 ### Bug Fixes & Improvements
-- Fixed cursor visibility/height glitches around completed task green dots by rendering them as non-editable widgets, with single-key `Backspace`/`Delete` removal and caret boundary protection.
-- Auto-healed legacy `^blockId` tokens previously misplaced inside trailing hyperlinks.
-- Fixed multi-window desync after renaming notes or rewriting vault-wide links.
-- Refined onboarding card hierarchy and shortcut hints for a cleaner visual look.
+- Rebuilt floating glass card shadows with outer-only dual-layer compositing to preserve crystal-clear Liquid Glass translucency.
+- Improved user scroll-intent protection and smart Markdown paste detection.
 
 ---
 
@@ -190,11 +195,13 @@ Active updates are underway. Bug reports and feature ideas are welcome in [Issue
 - [x] `@` / `[[` / `⌘L` trigger for vault-wide wikilinks & anchor jumps
 - [x] `/` / `⌘/` Notion-style slash command menu
 - [x] Native Liquid Glass visual polish across all menus & popovers
+- [x] Notion-style foldable lists with smooth collapse animations
+- [x] 5-state circular task checkboxes, due-date picker & active reminders
+- [x] `⌘F` Liquid Glass find bar & `⌘P` full-text body search
 
 ### Planned
 - [ ] Redesigned custom App icon
 - [ ] Setting to auto-create daily dated Markdown notes
-- [ ] Notion-style inline toggle blocks
 
 ### Someday
 - [ ] macOS Desktop Widget

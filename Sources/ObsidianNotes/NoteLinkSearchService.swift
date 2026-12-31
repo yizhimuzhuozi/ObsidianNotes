@@ -608,7 +608,7 @@ final class NoteLinkSearchService: @unchecked Sendable {
         text = text.replacingOccurrences(of: #"\s*\^[A-Za-z0-9-]+\s*$"#, with: "", options: .regularExpression)
         // 移除标题/列表/待办/引用前缀
         text = text.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"^[-*+]\s+\[[ xX]\]\s+"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"^[-*+]\s+\[[ xX\/!-]\]\s+"#, with: "", options: .regularExpression)
         text = text.replacingOccurrences(of: #"^(?:[-*+]|\d+\.)\s+"#, with: "", options: .regularExpression)
         text = text.replacingOccurrences(of: #"^>+\s*"#, with: "", options: .regularExpression)
         // 移除注释与完成日期尾巴

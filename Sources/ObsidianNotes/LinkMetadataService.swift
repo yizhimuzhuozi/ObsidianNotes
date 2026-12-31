@@ -62,7 +62,12 @@ actor LinkMetadataService {
         let normalized = Self.normalizeURLString(rawURL)
         if let cached = memoryCache[normalized],
            Date().timeIntervalSince(cached.fetchedAt) < 7 * 24 * 3600 {
-            return cached
+            let fixed = Self.normalizeTwitterMetadata(cached)
+            if fixed.title != cached.title || fixed.siteName != cached.siteName {
+                memoryCache[normalized] = fixed
+                saveCacheToDisk()
+            }
+            return fixed
         }
 
         if let existingTask = inFlightTasks[normalized] {
@@ -194,7 +199,7 @@ actor LinkMetadataService {
         let finalSiteName = cleanSite.isEmpty ? host : cleanSite
         let finalTitle = cleanTitle.isEmpty ? friendlyFallbackTitle(url: url, host: host) : cleanTitle
 
-        return LinkMetadata(
+        let meta = LinkMetadata(
             url: normalizedURL,
             title: finalTitle,
             siteName: finalSiteName,
@@ -202,6 +207,33 @@ actor LinkMetadataService {
             imageUrl: imageUrl,
             faviconDataUrl: faviconDataUrl,
             fetchedAt: Date()
+        )
+        return normalizeTwitterMetadata(meta)
+    }
+
+    private static func isTwitterHost(_ urlString: String) -> Bool {
+        guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
+        let stripped = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        return stripped == "x.com" || stripped == "twitter.com" || stripped == "mobile.x.com" || stripped == "mobile.twitter.com"
+    }
+
+    private static func normalizeTwitterMetadata(_ meta: LinkMetadata) -> LinkMetadata {
+        guard isTwitterHost(meta.url) else { return meta }
+        let t = meta.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let s = meta.siteName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let newTitle = (t.isEmpty || t == "x" || t == "x.com" || t == "twitter.com") ? "Twitter" : meta.title
+        let newSite = (s.isEmpty || s == "x" || s == "x.com" || s == "twitter.com") ? "Twitter" : meta.siteName
+        if newTitle == meta.title && newSite == meta.siteName {
+            return meta
+        }
+        return LinkMetadata(
+            url: meta.url,
+            title: newTitle,
+            siteName: newSite,
+            description: meta.description,
+            imageUrl: meta.imageUrl,
+            faviconDataUrl: meta.faviconDataUrl,
+            fetchedAt: meta.fetchedAt
         )
     }
 

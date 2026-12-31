@@ -31,6 +31,18 @@ private struct EditorGlassCapsuleModifier: ViewModifier {
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular, in: .capsule)
+                .background(
+                    FloatingCardOuterShadow(
+                        isCapsule: true,
+                        ambientOpacity: 0.16,
+                        ambientRadius: 14,
+                        ambientOffsetY: 5,
+                        contactOpacity: 0.06,
+                        contactRadius: 2.5,
+                        contactOffsetY: 1
+                    )
+                    .allowsHitTesting(false)
+                )
         } else {
             content
                 .background(
@@ -73,6 +85,18 @@ private struct EditorGlassCardModifier: ViewModifier {
         if #available(macOS 26.0, *) {
             content
                 .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius, style: .continuous))
+                .background(
+                    FloatingCardOuterShadow(
+                        cornerRadius: cornerRadius,
+                        ambientOpacity: 0.20,
+                        ambientRadius: 22,
+                        ambientOffsetY: 9,
+                        contactOpacity: 0.07,
+                        contactRadius: 4,
+                        contactOffsetY: 2
+                    )
+                    .allowsHitTesting(false)
+                )
         } else {
             content
                 .background(
@@ -673,14 +697,9 @@ struct DoneDateGlassTooltipLayer: View {
                                 }
                         }
                     )
-                    .scaleEffect(anim.shown ? 1.0 : 0.92, anchor: .center)
+                    .scaleEffect(anim.shown ? 1.0 : 0.89, anchor: flipBelow ? .top : .bottom)
+                    .offset(y: anim.shown ? 0 : (flipBelow ? -5 : 5))
                     .opacity(anim.shown ? 1.0 : 0.0)
-                    .animation(
-                        anim.shown
-                            ? .spring(response: 0.20, dampingFraction: 0.86)
-                            : .easeOut(duration: 0.13),
-                        value: anim.shown
-                    )
                     .padding(.leading, max(0, clampedLeft))
                     .padding(.top, max(0, targetTop))
                     .animation(
@@ -703,10 +722,13 @@ struct DoneDateGlassTooltipLayer: View {
                     state.anchorY = newVal.anchorY
                     state.isMounted = true
                     let work = DispatchWorkItem { [weak state] in
-                        state?.shown = true
+                        guard let state else { return }
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                            state.shown = true
+                        }
                     }
                     state.pendingWork = work
-                    DispatchQueue.main.async(execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
                 } else {
                     state.animatePosition = true
                     state.date = newVal.date
@@ -715,13 +737,15 @@ struct DoneDateGlassTooltipLayer: View {
                 }
             } else if state.isMounted {
                 state.animatePosition = false
-                state.shown = false
+                withAnimation(.easeOut(duration: 0.14)) {
+                    state.shown = false
+                }
                 let work = DispatchWorkItem { [weak state] in
                     guard let state, !state.shown else { return }
                     state.isMounted = false
                 }
                 state.pendingWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.17, execute: work)
             }
         }
     }
@@ -804,6 +828,7 @@ struct LinkGlassPopoverLayer: View {
                     }
                 }()
                 let clampedTop = min(max(rawTop, topSafe), max(topSafe, containerSize.height - popH - 14))
+                let isBelow = clampedTop >= s.anchor.midY
                 let hoverBridgePad: CGFloat = 5
 
                 ZStack(alignment: .topLeading) {
@@ -840,14 +865,9 @@ struct LinkGlassPopoverLayer: View {
                         .onDisappear {
                             onHoverChanged(false)
                         }
-                        .scaleEffect(anim.shown ? 1.0 : 0.93, anchor: .center)
+                        .scaleEffect(anim.shown ? 1.0 : 0.90, anchor: isBelow ? .top : .bottom)
+                        .offset(y: anim.shown ? 0 : (isBelow ? -5 : 5))
                         .opacity(anim.shown ? 1.0 : 0.0)
-                        .animation(
-                            anim.shown
-                                ? .spring(response: 0.20, dampingFraction: 0.86)
-                                : .easeOut(duration: 0.13),
-                            value: anim.shown
-                        )
                         .allowsHitTesting(anim.shown)
                         .padding(.leading, max(0, clampedLeft))
                         .padding(.top, max(topSafe - hoverBridgePad, clampedTop - hoverBridgePad))
@@ -872,23 +892,28 @@ struct LinkGlassPopoverLayer: View {
                     state.snapshot = newVal
                     state.isMounted = true
                     let work = DispatchWorkItem { [weak state] in
-                        state?.shown = true
+                        guard let state else { return }
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                            state.shown = true
+                        }
                     }
                     state.pendingWork = work
-                    DispatchQueue.main.async(execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
                 } else {
                     state.animatePosition = true
                     state.snapshot = newVal
                 }
             } else if state.isMounted {
                 state.animatePosition = false
-                state.shown = false
+                withAnimation(.easeOut(duration: 0.14)) {
+                    state.shown = false
+                }
                 let work = DispatchWorkItem { [weak state] in
                     guard let state, !state.shown else { return }
                     state.isMounted = false
                 }
                 state.pendingWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.17, execute: work)
             }
         }
     }
@@ -1068,6 +1093,7 @@ struct SelectionActionGlassPillLayer: View {
                 let aboveTop = anim.anchor.top - pillH - 8
                 let rawTop = aboveTop < 54 ? (anim.anchor.bottom + 8) : aboveTop
                 let clampedTop = min(max(rawTop, 10), max(10, containerSize.height - pillH - 10))
+                let isBelow = clampedTop >= anim.anchor.midY
 
                 HStack(spacing: 2) {
                     GlassHoverCircleIconButton(
@@ -1094,14 +1120,9 @@ struct SelectionActionGlassPillLayer: View {
                 .padding(.vertical, 3)
                 .fixedSize()
                 .editorLiquidGlassCapsule()
-                .scaleEffect(anim.shown ? 1.0 : 0.92, anchor: .center)
+                .scaleEffect(anim.shown ? 1.0 : 0.88, anchor: isBelow ? .top : .bottom)
+                .offset(y: anim.shown ? 0 : (isBelow ? -5 : 5))
                 .opacity(anim.shown ? 1.0 : 0.0)
-                .animation(
-                    anim.shown
-                        ? .spring(response: 0.20, dampingFraction: 0.86)
-                        : .easeOut(duration: 0.12),
-                    value: anim.shown
-                )
                 .allowsHitTesting(anim.shown)
                 .padding(.leading, max(0, clampedLeft))
                 .padding(.top, max(0, clampedTop))
@@ -1122,23 +1143,28 @@ struct SelectionActionGlassPillLayer: View {
                     state.anchor = newVal.anchor
                     state.isMounted = true
                     let work = DispatchWorkItem { [weak state] in
-                        state?.shown = true
+                        guard let state else { return }
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                            state.shown = true
+                        }
                     }
                     state.pendingWork = work
-                    DispatchQueue.main.async(execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
                 } else {
                     state.animatePosition = true
                     state.anchor = newVal.anchor
                 }
             } else if state.isMounted {
                 state.animatePosition = false
-                state.shown = false
+                withAnimation(.easeOut(duration: 0.13)) {
+                    state.shown = false
+                }
                 let work = DispatchWorkItem { [weak state] in
                     guard let state, !state.shown else { return }
                     state.isMounted = false
                 }
                 state.pendingWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
             }
         }
     }
@@ -1189,6 +1215,7 @@ struct CommentGlassPopoverLayer: View {
                     return min(containerSize.height - cardH - 16, max(54, below))
                 }()
                 let clampedTop = min(max(rawTop, 50), max(50, containerSize.height - cardH - 14))
+                let isBelow = clampedTop >= s.anchor.midY
 
                 ZStack(alignment: .topLeading) {
                     if s.isEditing {
@@ -1223,14 +1250,9 @@ struct CommentGlassPopoverLayer: View {
                         .onDisappear {
                             onHoverChanged(false)
                         }
-                        .scaleEffect(anim.shown ? 1.0 : 0.94, anchor: .center)
+                        .scaleEffect(anim.shown ? 1.0 : 0.91, anchor: isBelow ? .top : .bottom)
+                        .offset(y: anim.shown ? 0 : (isBelow ? -6 : 6))
                         .opacity(anim.shown ? 1.0 : 0.0)
-                        .animation(
-                            anim.shown
-                                ? .spring(response: 0.22, dampingFraction: 0.86)
-                                : .easeOut(duration: 0.13),
-                            value: anim.shown
-                        )
                         .allowsHitTesting(anim.shown)
                         .padding(.leading, max(0, clampedLeft))
                         .padding(.top, max(0, clampedTop))
@@ -1255,23 +1277,28 @@ struct CommentGlassPopoverLayer: View {
                     state.snapshot = newVal
                     state.isMounted = true
                     let work = DispatchWorkItem { [weak state] in
-                        state?.shown = true
+                        guard let state else { return }
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.80)) {
+                            state.shown = true
+                        }
                     }
                     state.pendingWork = work
-                    DispatchQueue.main.async(execute: work)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
                 } else {
                     state.animatePosition = true
                     state.snapshot = newVal
                 }
             } else if state.isMounted {
                 state.animatePosition = false
-                state.shown = false
+                withAnimation(.easeOut(duration: 0.14)) {
+                    state.shown = false
+                }
                 let work = DispatchWorkItem { [weak state] in
                     guard let state, !state.shown else { return }
                     state.isMounted = false
                 }
                 state.pendingWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.17, execute: work)
             }
         }
     }
@@ -2095,14 +2122,24 @@ struct SlashCommandGlassMenuLayer: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 2) {
                             ForEach(state.items) { item in
-                                let showGroupHeader = item.id == 0 || state.items[item.id - 1].group != item.group
-                                if showGroupHeader && !item.groupTitle.isEmpty {
-                                    Text(item.groupTitle)
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(Color.primary.opacity(0.42))
-                                        .padding(.horizontal, 9)
-                                        .padding(.top, item.id == 0 ? 3 : 8)
-                                        .padding(.bottom, 2)
+                                let isFirstDanger = item.isDanger && (item.id == 0 || !state.items[item.id - 1].isDanger)
+                                if isFirstDanger && item.id > 0 {
+                                    Rectangle()
+                                        .fill(Color.primary.opacity(0.08))
+                                        .frame(height: 0.5)
+                                        .padding(.top, 7)
+                                        .padding(.bottom, 5)
+                                        .padding(.horizontal, 6)
+                                } else {
+                                    let showGroupHeader = item.id == 0 || state.items[item.id - 1].group != item.group
+                                    if showGroupHeader && !item.groupTitle.isEmpty {
+                                        Text(item.groupTitle)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(Color.primary.opacity(0.42))
+                                            .padding(.horizontal, 9)
+                                            .padding(.top, item.id == 0 ? 3 : 8)
+                                            .padding(.bottom, 2)
+                                    }
                                 }
 
                                 let isActive = item.id == state.selectedIndex
@@ -2222,11 +2259,629 @@ struct SlashCommandGlassMenuLayer: View {
         case "divider": return "minus"
         case "image": return "photo"
         case "table": return "tablecells"
+        case "dueDate": return "calendar.badge.clock"
         case "date": return "calendar"
         case "comment": return "text.bubble"
         case "duplicateLine": return "doc.on.doc"
         case "deleteLine": return "trash"
         default: return nil
         }
+    }
+}
+
+// MARK: - 定时任务日历小图标：悬停原生 Liquid Glass 胶囊提示
+
+@MainActor
+private final class DueDateTooltipAnimState: ObservableObject {
+    @Published var isMounted = false
+    @Published var shown = false
+    @Published var animatePosition = false
+    @Published var date = ""
+    @Published var time = ""
+    @Published var urgency = "future"
+    @Published var anchorX: CGFloat = 0
+    @Published var anchorY: CGFloat = 0
+    var pendingWork: DispatchWorkItem?
+}
+
+struct DueDateGlassTooltipLayer: View {
+    let tooltip: DueDateTooltipState
+    let containerSize: CGSize
+    @StateObject private var anim = DueDateTooltipAnimState()
+    @StateObject private var measuredSize = LocalState(CGSize(width: 140, height: 26))
+
+    var body: some View {
+        Group {
+            if anim.isMounted, !anim.date.isEmpty {
+                let popW = max(measuredSize.value.width, 112)
+                let popH = max(measuredSize.value.height, 25)
+                let margin: CGFloat = 12
+                let clampedLeft = min(
+                    max(anim.anchorX - popW * 0.5, margin),
+                    max(margin, containerSize.width - popW - margin)
+                )
+                let flipBelow = anim.anchorY < 76
+                let targetTop = flipBelow ? (anim.anchorY + 12) : (anim.anchorY - popH - 12)
+
+                tooltipPill
+                    .background(
+                        GeometryReader { g in
+                            Color.clear
+                                .onAppear {
+                                    if g.size.width > 10 { measuredSize.value = g.size }
+                                }
+                                .onChange(of: g.size) { _, newSize in
+                                    if newSize.width > 10 { measuredSize.value = newSize }
+                                }
+                        }
+                    )
+                    .scaleEffect(anim.shown ? 1.0 : 0.89, anchor: flipBelow ? .top : .bottom)
+                    .offset(y: anim.shown ? 0 : (flipBelow ? -5 : 5))
+                    .opacity(anim.shown ? 1.0 : 0.0)
+                    .padding(.leading, max(0, clampedLeft))
+                    .padding(.top, max(0, targetTop))
+                    .animation(
+                        anim.animatePosition ? .spring(response: 0.24, dampingFraction: 0.84) : nil,
+                        value: CGPoint(x: clampedLeft, y: targetTop)
+                    )
+            }
+        }
+        .allowsHitTesting(false)
+        .onChange(of: tooltip) { _, newVal in
+            let state = anim
+            state.pendingWork?.cancel()
+            state.pendingWork = nil
+
+            if newVal.visible, !newVal.date.isEmpty {
+                if !state.shown {
+                    state.animatePosition = false
+                    state.date = newVal.date
+                    state.time = newVal.time
+                    state.urgency = newVal.urgency
+                    state.anchorX = newVal.anchorX
+                    state.anchorY = newVal.anchorY
+                    state.isMounted = true
+                    let work = DispatchWorkItem { [weak state] in
+                        guard let state else { return }
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                            state.shown = true
+                        }
+                    }
+                    state.pendingWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
+                } else {
+                    state.animatePosition = true
+                    state.date = newVal.date
+                    state.time = newVal.time
+                    state.urgency = newVal.urgency
+                    state.anchorX = newVal.anchorX
+                    state.anchorY = newVal.anchorY
+                }
+            } else if state.isMounted {
+                state.animatePosition = false
+                withAnimation(.easeOut(duration: 0.14)) {
+                    state.shown = false
+                }
+                let work = DispatchWorkItem { [weak state] in
+                    guard let state, !state.shown else { return }
+                    state.isMounted = false
+                }
+                state.pendingWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.17, execute: work)
+            }
+        }
+    }
+
+    private var accentColor: Color {
+        switch anim.urgency {
+        case "overdue":
+            return Color(nsColor: NSColor(name: nil) { app in
+                app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                    ? NSColor(calibratedRed: 1.0, green: 0.37, blue: 0.34, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.89, green: 0.22, blue: 0.21, alpha: 1.0)
+            })
+        case "today":
+            return Color(nsColor: NSColor(name: nil) { app in
+                app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                    ? NSColor(calibratedRed: 1.0, green: 0.64, blue: 0.23, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.90, green: 0.49, blue: 0.13, alpha: 1.0)
+            })
+        default:
+            return Color(nsColor: NSColor(name: nil) { app in
+                app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                    ? NSColor(calibratedRed: 0.36, green: 0.55, blue: 1.0, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.16, green: 0.35, blue: 0.94, alpha: 1.0)
+            })
+        }
+    }
+
+    private var relativeLabel: String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        guard let targetDate = fmt.date(from: anim.date) else { return anim.date }
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        let targetStart = cal.startOfDay(for: targetDate)
+        let diff = cal.dateComponents([.day], from: todayStart, to: targetStart).day ?? 0
+
+        if diff == 0 {
+            return anim.time.isEmpty ? L10n.t("今天到期", "Due Today") : L10n.t("今天 \(anim.time)", "Today \(anim.time)")
+        } else if diff == 1 {
+            return anim.time.isEmpty ? L10n.t("明天", "Tomorrow") : L10n.t("明天 \(anim.time)", "Tomorrow \(anim.time)")
+        } else if diff == 2 {
+            return anim.time.isEmpty ? L10n.t("后天", "In 2 days") : L10n.t("后天 \(anim.time)", "In 2d \(anim.time)")
+        } else if diff == -1 {
+            return anim.time.isEmpty ? L10n.t("昨天逾期", "Overdue 1d") : L10n.t("昨天 \(anim.time)", "Yesterday \(anim.time)")
+        } else if diff < -1 {
+            return L10n.t("逾期 \(-diff) 天", "Overdue \(-diff)d")
+        } else {
+            return anim.time.isEmpty ? anim.date : "\(anim.date) \(anim.time)"
+        }
+    }
+
+    private var secondaryDateText: String? {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        guard let targetDate = fmt.date(from: anim.date) else { return nil }
+        let cal = Calendar.current
+        let diff = cal.dateComponents([.day], from: cal.startOfDay(for: Date()), to: cal.startOfDay(for: targetDate)).day ?? 0
+        if diff <= 2 {
+            return anim.date
+        }
+        return nil
+    }
+
+    private var tooltipPill: some View {
+        HStack(spacing: 5.5) {
+            Image(systemName: anim.time.isEmpty ? "calendar" : "calendar.badge.clock")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(accentColor)
+            Text(relativeLabel)
+                .font(.custom("PingFang SC", size: 11.5).weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(anim.urgency == "overdue" ? accentColor : Color.primary.opacity(0.92))
+            if let secondary = secondaryDateText {
+                Text("· \(secondary)")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.primary.opacity(0.52))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            Capsule()
+                .fill(Color(nsColor: NSColor(name: nil) { app in
+                    app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                        ? NSColor(calibratedRed: 0.16, green: 0.16, blue: 0.18, alpha: 0.76)
+                        : NSColor(calibratedRed: 0.99, green: 0.99, blue: 1.0, alpha: 0.80)
+                }))
+        )
+        .editorLiquidGlassCapsule()
+    }
+}
+
+// MARK: - 定时任务原生 Liquid Glass 日期与时间选择浮层（`/` 或单击行尾日历图标触发）
+
+@MainActor
+private final class DueDatePickerModel: ObservableObject {
+    @Published var displayedMonth: Date = Date()
+    @Published var selectedDate: Date = Date()
+    @Published var enableTime: Bool = false
+    @Published var selectedHour: Int = 9
+    @Published var selectedMinute: Int = 0
+    @Published var lastSessionToken: Int = -1
+
+    func configure(from state: DueDatePickerState) {
+        guard state.sessionToken != lastSessionToken else { return }
+        lastSessionToken = state.sessionToken
+        let cal = Calendar.current
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        if !state.date.isEmpty, let parsed = fmt.date(from: state.date) {
+            selectedDate = parsed
+            displayedMonth = parsed
+        } else {
+            // 默认预选明天（最常见定时场景），用户点「今天」或月历一步可改
+            let tomorrow = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+            selectedDate = tomorrow
+            displayedMonth = tomorrow
+        }
+        if !state.time.isEmpty {
+            let parts = state.time.split(separator: ":")
+            if parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]) {
+                enableTime = true
+                selectedHour = min(max(h, 0), 23)
+                selectedMinute = min(max(m, 0), 59)
+            } else {
+                enableTime = false
+            }
+        } else {
+            enableTime = false
+            selectedHour = 9
+            selectedMinute = 0
+        }
+    }
+
+    var formattedDate: String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: selectedDate)
+    }
+
+    var formattedTime: String {
+        guard enableTime else { return "" }
+        return String(format: "%02d:%02d", selectedHour, selectedMinute)
+    }
+
+    func shiftMonth(by delta: Int) {
+        if let next = Calendar.current.date(byAdding: .month, value: delta, to: displayedMonth) {
+            displayedMonth = next
+        }
+    }
+
+    func selectOffsetDays(_ days: Int) {
+        let cal = Calendar.current
+        if let target = cal.date(byAdding: .day, value: days, to: cal.startOfDay(for: Date())) {
+            selectedDate = target
+            displayedMonth = target
+        }
+    }
+
+    func selectNextMonday() {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weekday = cal.component(.weekday, from: today) // 1=Sun, 2=Mon
+        let daysUntilNextMonday = ((9 - weekday) % 7) == 0 ? 7 : ((9 - weekday) % 7)
+        if let target = cal.date(byAdding: .day, value: daysUntilNextMonday, to: today) {
+            selectedDate = target
+            displayedMonth = target
+        }
+    }
+}
+
+struct DueDateGlassPickerLayer: View {
+    let state: DueDatePickerState
+    let containerSize: CGSize
+    let onApply: (String, String) -> Void
+    let onClear: () -> Void
+    let onDismiss: () -> Void
+
+    @StateObject private var model = DueDatePickerModel()
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+
+    private var weekdays: [String] {
+        L10n.isChinese
+            ? ["一", "二", "三", "四", "五", "六", "日"]
+            : ["M", "T", "W", "T", "F", "S", "S"]
+    }
+
+    private var monthHeaderText: String {
+        let fmt = DateFormatter()
+        if L10n.isChinese {
+            fmt.dateFormat = "yyyy年 M月"
+        } else {
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "MMM yyyy"
+        }
+        return fmt.string(from: model.displayedMonth)
+    }
+
+    private var monthDays: [Date?] {
+        let cal = Calendar.current
+        let comps = cal.dateComponents([.year, .month], from: model.displayedMonth)
+        guard let firstDay = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstDay) else {
+            return []
+        }
+        let weekday = cal.component(.weekday, from: firstDay) // 1=Sun..7=Sat
+        let leadingEmpty = (weekday + 5) % 7 // 周一为第 0 列
+        var cells: [Date?] = Array(repeating: nil, count: leadingEmpty)
+        for day in range {
+            if let d = cal.date(byAdding: .day, value: day - 1, to: firstDay) {
+                cells.append(d)
+            }
+        }
+        return cells
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if state.visible {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onDismiss()
+                    }
+
+                let cardW: CGFloat = 274
+                let cardH: CGFloat = model.enableTime ? 344 : 292
+                let margin: CGFloat = 12
+                let clampedLeft = min(
+                    max(state.anchor.midX - cardW * 0.5, margin),
+                    max(margin, containerSize.width - cardW - margin)
+                )
+                let spaceBelow = containerSize.height - state.anchor.bottom - 16
+                let showAbove = spaceBelow < cardH && state.anchor.top > cardH + 20
+                let rawTop = showAbove ? (state.anchor.top - cardH - 10) : (state.anchor.bottom + 8)
+                let clampedTop = min(max(rawTop, 56), max(56, containerSize.height - cardH - 14))
+
+                pickerCard
+                    .frame(width: cardW)
+                    .padding(.leading, max(0, clampedLeft))
+                    .padding(.top, max(0, clampedTop))
+                    .transition(.scale(scale: 0.94, anchor: showAbove ? .bottom : .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.24, dampingFraction: 0.82), value: state.visible)
+        .onAppear {
+            if state.visible { model.configure(from: state) }
+        }
+        .onChange(of: state) { _, newVal in
+            if newVal.visible {
+                model.configure(from: newVal)
+            }
+        }
+    }
+
+    private var pickerCard: some View {
+        VStack(spacing: 10) {
+            // 1. 顶部快捷日期胶囊
+            HStack(spacing: 5) {
+                quickDatePill(L10n.t("今天", "Today"), offset: 0)
+                quickDatePill(L10n.t("明天", "Tomorrow"), offset: 1)
+                quickDatePill(L10n.t("后天", "+2d"), offset: 2)
+                Button {
+                    model.selectNextMonday()
+                } label: {
+                    Text(L10n.t("下周一", "Next Mon"))
+                        .font(.custom("PingFang SC", size: 11).weight(.medium))
+                        .foregroundStyle(Color.primary.opacity(0.84))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.065)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // 2. 月份切换栏
+            HStack {
+                Button {
+                    model.shiftMonth(by: -1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.primary.opacity(0.66))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text(monthHeaderText)
+                    .font(.custom("PingFang SC", size: 12.5).weight(.semibold))
+                    .foregroundStyle(Color.primary.opacity(0.90))
+
+                Spacer()
+
+                Button {
+                    model.shiftMonth(by: 1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.primary.opacity(0.66))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            // 3. 迷你日历网格
+            VStack(spacing: 4) {
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(Array(weekdays.enumerated()), id: \.offset) { _, wd in
+                        Text(wd)
+                            .font(.custom("PingFang SC", size: 10.5).weight(.medium))
+                            .foregroundStyle(Color.primary.opacity(0.42))
+                            .frame(height: 16)
+                    }
+                }
+
+                LazyVGrid(columns: columns, spacing: 3) {
+                    ForEach(Array(monthDays.enumerated()), id: \.offset) { _, dateOpt in
+                        if let date = dateOpt {
+                            let isSelected = Calendar.current.isDate(date, inSameDayAs: model.selectedDate)
+                            let isToday = Calendar.current.isDateInToday(date)
+                            Button {
+                                model.selectedDate = date
+                            } label: {
+                                Text("\(Calendar.current.component(.day, from: date))")
+                                    .font(.system(size: 12, weight: isSelected || isToday ? .semibold : .regular, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(
+                                        isSelected
+                                            ? Color.white
+                                            : (isToday ? Color.accentColor : Color.primary.opacity(0.86))
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 24)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(
+                                                isSelected
+                                                    ? Color.accentColor
+                                                    : (isToday ? Color.accentColor.opacity(0.12) : Color.clear)
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Color.clear.frame(height: 24)
+                        }
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 0.5)
+
+            // 4. 可选具体提醒时间（HH:mm）
+            VStack(spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bell")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(model.enableTime ? Color.accentColor : Color.secondary)
+                    Text(L10n.t("精确提醒时间", "Exact Reminder Time"))
+                        .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                        .foregroundStyle(Color.primary.opacity(0.84))
+                    Spacer()
+                    Toggle("", isOn: $model.enableTime)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                }
+
+                if model.enableTime {
+                    HStack(spacing: 5) {
+                        timePresetPill("09:00", hour: 9, minute: 0)
+                        timePresetPill("14:00", hour: 14, minute: 0)
+                        timePresetPill("18:00", hour: 18, minute: 0)
+                        Spacer(minLength: 4)
+                        HStack(spacing: 3) {
+                            Menu {
+                                ForEach(0..<24, id: \.self) { h in
+                                    Button(String(format: "%02d 时", h)) { model.selectedHour = h }
+                                }
+                            } label: {
+                                Text(String(format: "%02d", model.selectedHour))
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.primary.opacity(0.88))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3.5)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.08)))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+
+                            Text(":")
+                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(Color.primary.opacity(0.55))
+
+                            Menu {
+                                ForEach(Array(stride(from: 0, to: 60, by: 5)), id: \.self) { m in
+                                    Button(String(format: "%02d 分", m)) { model.selectedMinute = m }
+                                }
+                            } label: {
+                                Text(String(format: "%02d", model.selectedMinute))
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.primary.opacity(0.88))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3.5)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.08)))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                        }
+                    }
+                }
+            }
+
+            // 5. 底部操作栏（清除 / 取消 / 确定）
+            HStack(spacing: 6) {
+                if state.hasExisting {
+                    Button {
+                        onClear()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(L10n.t("移除", "Clear"))
+                                .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                        }
+                        .foregroundStyle(Color.red.opacity(0.86))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.red.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                Button {
+                    onDismiss()
+                } label: {
+                    Text(L10n.t("取消", "Cancel"))
+                        .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                        .foregroundStyle(Color.primary.opacity(0.68))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onApply(model.formattedDate, model.formattedTime)
+                } label: {
+                    Text(L10n.t("确定", "Set"))
+                        .font(.custom("PingFang SC", size: 11.5).weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.accentColor))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(nsColor: NSColor(name: nil) { app in
+                    app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                        ? NSColor(calibratedRed: 0.14, green: 0.14, blue: 0.16, alpha: 0.84)
+                        : NSColor(calibratedRed: 0.985, green: 0.988, blue: 0.995, alpha: 0.86)
+                }))
+        )
+        .editorLiquidGlassCard(cornerRadius: 18)
+    }
+
+    private func quickDatePill(_ title: String, offset: Int) -> some View {
+        let target = Calendar.current.date(byAdding: .day, value: offset, to: Calendar.current.startOfDay(for: Date()))
+        let active = target.map { Calendar.current.isDate($0, inSameDayAs: model.selectedDate) } ?? false
+        return Button {
+            model.selectOffsetDays(offset)
+        } label: {
+            Text(title)
+                .font(.custom("PingFang SC", size: 11).weight(.medium))
+                .foregroundStyle(active ? Color.white : Color.primary.opacity(0.84))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4.5)
+                .background(Capsule().fill(active ? Color.accentColor : Color.primary.opacity(0.065)))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func timePresetPill(_ title: String, hour: Int, minute: Int) -> some View {
+        let active = model.selectedHour == hour && model.selectedMinute == minute
+        return Button {
+            model.selectedHour = hour
+            model.selectedMinute = minute
+        } label: {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(active ? Color.white : Color.primary.opacity(0.76))
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(active ? Color.accentColor : Color.primary.opacity(0.065)))
+        }
+        .buttonStyle(.plain)
     }
 }

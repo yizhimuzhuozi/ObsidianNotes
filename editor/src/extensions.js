@@ -1,7 +1,8 @@
-import { Extension, InputRule, Mark, Node } from '@tiptap/core'
+import { Extension, InputRule, Mark, Node, mergeAttributes, wrappingInputRule } from '@tiptap/core'
 import Heading from '@tiptap/extension-heading'
 import Image from '@tiptap/extension-image'
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
+import TaskItem from '@tiptap/extension-task-item'
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import { common, createLowlight } from 'lowlight'
@@ -80,17 +81,44 @@ export const EmojiSoftener = Extension.create({
     const decoKey = new PluginKey('emojiSoftener')
     const dateKey = new PluginKey('obsidianTaskDoneDate')
 
-    function findDoneDateRanges(doc) {
+    function computeDueUrgency(dateStr, timeStr) {
+      const today = formatTodayISO()
+      if (!dateStr) return 'future'
+      if (dateStr < today) return 'overdue'
+      if (dateStr === today) {
+        if (timeStr && /^\d{2}:\d{2}$/.test(timeStr)) {
+          const now = new Date()
+          const nowHHMM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+          if (timeStr < nowHHMM) return 'overdue'
+        }
+        return 'today'
+      }
+      return 'future'
+    }
+
+    function findHiddenMetaDateRanges(doc) {
       const ranges = []
       doc.descendants((node, pos) => {
         if (!node.isText || !node.text) return
-        const regex = /(\s*)✅\s*(\d{4}-\d{2}-\d{2})/g
+        const doneRegex = /(\s*)✅\s*(\d{4}-\d{2}-\d{2})/g
         let match
-        while ((match = regex.exec(node.text)) !== null) {
+        while ((match = doneRegex.exec(node.text)) !== null) {
           ranges.push({
+            kind: 'done',
             from: pos + match.index,
             to: pos + match.index + match[0].length,
             dateStr: match[2],
+            timeStr: '',
+          })
+        }
+        const dueRegex = /(\s*)(?:📅|⏳)\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/g
+        while ((match = dueRegex.exec(node.text)) !== null) {
+          ranges.push({
+            kind: 'due',
+            from: pos + match.index,
+            to: pos + match.index + match[0].length,
+            dateStr: match[2],
+            timeStr: match[3] || '',
           })
         }
       })
@@ -106,13 +134,27 @@ export const EmojiSoftener = Extension.create({
       return dot
     }
 
+    function createDueIconWidget(dateStr, timeStr, rangeFrom, rangeTo, isAtStart) {
+      const urgency = computeDueUrgency(dateStr, timeStr)
+      const badge = document.createElement('span')
+      badge.className = `obsidian-due-icon is-${urgency}${timeStr ? ' has-time' : ''}${isAtStart ? ' is-at-start' : ''}`
+      badge.setAttribute('data-due-date', dateStr)
+      badge.setAttribute('data-due-time', timeStr || '')
+      badge.setAttribute('data-due-urgency', urgency)
+      badge.setAttribute('data-due-from', String(rangeFrom))
+      badge.setAttribute('data-due-to', String(rangeTo))
+      badge.setAttribute('role', 'button')
+      badge.textContent = '\u2060'
+      return badge
+    }
+
     function buildDecorations(doc) {
       const decos = []
       doc.descendants((node, pos) => {
         if (!node.isText || !node.text) return
-        const regex = /(\s*)✅(?:\s*(\d{4}-\d{2}-\d{2}))?/g
+        const doneRegex = /(\s*)✅(?:\s*(\d{4}-\d{2}-\d{2}))?/g
         let match
-        while ((match = regex.exec(node.text)) !== null) {
+        while ((match = doneRegex.exec(node.text)) !== null) {
           const from = pos + match.index
           const to = from + match[0].length
           const dateStr = match[2]
@@ -139,6 +181,33 @@ export const EmojiSoftener = Extension.create({
             )
           }
         }
+
+        const dueRegex = /(\s*)(?:📅|⏳)\s*(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/g
+        while ((match = dueRegex.exec(node.text)) !== null) {
+          const from = pos + match.index
+          const to = from + match[0].length
+          const dateStr = match[2]
+          const timeStr = match[3] || ''
+          const urgency = computeDueUrgency(dateStr, timeStr)
+          // 检测该定时图标是否位于所在段落最开头（前侧无任何可见文字）
+          let isAtStart = false
+          try {
+            const $from = doc.resolve(from)
+            const beforeText = $from.parent.textBetween(0, $from.parentOffset, '\uFFFC', '\uFFFC')
+            isAtStart = beforeText.trim().length === 0
+          } catch {}
+          decos.push(
+            Decoration.inline(from, to, {
+              class: 'obsidian-due-source',
+            })
+          )
+          decos.push(
+            Decoration.widget(to, () => createDueIconWidget(dateStr, timeStr, from, to, isAtStart), {
+              side: -1,
+              key: `due-icon-${dateStr}-${timeStr}-${urgency}-${isAtStart ? 's' : 'e'}-${from}`,
+            })
+          )
+        }
       })
       return DecorationSet.create(doc, decos)
     }
@@ -151,12 +220,37 @@ export const EmojiSoftener = Extension.create({
             return buildDecorations(doc)
           },
           apply(tr, old) {
-            return tr.docChanged ? buildDecorations(tr.doc) : old
+            return tr.docChanged || tr.getMeta('refreshDueUrgency') ? buildDecorations(tr.doc) : old
           },
         },
         props: {
           decorations(state) {
             return this.getState(state)
+          },
+          handleTextInput(view, from, to, text) {
+            // 若新建空定时任务时段落里只有 ` 📅 YYYY-MM-DD` 且输入落到了它后面，自动把输入插到定时标签之前，
+            // 让任务文字自然居左对齐，日历小图标永远优雅跟随在文字末尾
+            if (from !== to || !text) return false
+            const { doc } = view.state
+            const ranges = findHiddenMetaDateRanges(doc)
+            const dueAtStart = ranges.find((r) => r.kind === 'due' && r.to === from)
+            if (!dueAtStart) return false
+            try {
+              const $start = doc.resolve(dueAtStart.from)
+              const beforeText = $start.parent.textBetween(0, $start.parentOffset, '\uFFFC', '\uFFFC')
+              if (beforeText.trim().length > 0) return false
+              const rawTag = doc.textBetween(dueAtStart.from, dueAtStart.to, '', '').trim()
+              const tr = view.state.tr.replaceWith(
+                dueAtStart.from,
+                dueAtStart.to,
+                view.state.schema.text(`${text} ${rawTag}`)
+              )
+              tr.setSelection(TextSelection.create(tr.doc, dueAtStart.from + text.length))
+              view.dispatch(tr)
+              return true
+            } catch {
+              return false
+            }
           },
           handleKeyDown(view, event) {
             if (event.metaKey || event.ctrlKey || event.altKey) return false
@@ -165,7 +259,7 @@ export const EmojiSoftener = Extension.create({
             if (!selection.empty) return false
 
             const pos = selection.from
-            const ranges = findDoneDateRanges(doc)
+            const ranges = findHiddenMetaDateRanges(doc)
             const hit =
               event.key === 'Backspace'
                 ? ranges.find((r) => r.to === pos)
@@ -181,7 +275,43 @@ export const EmojiSoftener = Extension.create({
           const { selection, doc } = newState
           if (!selection.empty) return null
           const pos = selection.head
-          const ranges = findDoneDateRanges(doc)
+
+          // 中文输入法（IME）兜底：新建空定时任务后若拼音直接上屏到行首 `📅 ...` 右侧，自动把日历标签挪回文字末尾
+          if (
+            !window.__obsidianExternalLoading &&
+            transactions.some((t) => t.docChanged && !t.getMeta('history$'))
+          ) {
+            try {
+              const $head = doc.resolve(pos)
+              const parent = $head.parent
+              if (parent.type.name === 'paragraph') {
+                const paraText = parent.textContent || ''
+                const m = paraText.match(/^\s*((?:📅|⏳)\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?)(\S[\s\S]*)$/)
+                if (m) {
+                  const oldHead = oldState.selection.head
+                  const $old = oldState.doc.resolve(Math.min(oldHead, oldState.doc.content.size))
+                  const oldParaText = ($old.parent.textContent || '').trim()
+                  if (/^(?:📅|⏳)\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2})?$/.test(oldParaText)) {
+                    const paraContentStart = $head.start()
+                    const paraContentEnd = $head.end()
+                    const tag = m[1].trim()
+                    const body = m[2].replace(/^\s+/, '')
+                    if (body.length > 0) {
+                      const tr = newState.tr.replaceWith(
+                        paraContentStart,
+                        paraContentEnd,
+                        newState.schema.text(`${body} ${tag}`)
+                      )
+                      tr.setSelection(TextSelection.create(tr.doc, paraContentStart + body.length))
+                      return tr
+                    }
+                  }
+                }
+              }
+            } catch {}
+          }
+
+          const ranges = findHiddenMetaDateRanges(doc)
           const inside = ranges.find((r) => pos > r.from && pos < r.to)
           if (!inside) return null
 
@@ -565,9 +695,284 @@ export function createRaycastCodeBlock(onCopyText) {
 }
 
 /**
+ * 通用平滑折叠 / 展开动画工具（纯 Web Animations API，绝不修改任何 DOM class/style attribute）：
+ * - 因为不触碰 DOM 属性，100% 不会触发 ProseMirror DOMObserver 销毁重建
+ * - 所有 overflow: hidden / 图标旋转 class 均由 ProseMirror Decoration 合法下发
+ */
+const activeFoldAnimSessions = new WeakMap()
+const MAX_FOLD_ANIMATED_BLOCKS = 24
+const FOLD_OUT_DURATION = 190
+const FOLD_OUT_OPACITY_DURATION = 125
+const FOLD_IN_DURATION = 250
+const FOLD_IN_OPACITY_DURATION = 175
+const FOLD_OUT_EASING = 'cubic-bezier(0.32, 0.72, 0, 1)'
+const FOLD_IN_EASING = 'cubic-bezier(0.16, 1, 0.3, 1)'
+
+export function cancelFoldAnimationFor(ownerKey) {
+  if (!ownerKey) return
+  const session = activeFoldAnimSessions.get(ownerKey)
+  if (!session) return
+  session.cancelled = true
+  clearTimeout(session.fallbackTimer)
+  for (const anim of session.anims) {
+    try {
+      anim.cancel()
+    } catch {}
+  }
+  activeFoldAnimSessions.delete(ownerKey)
+}
+
+export function animateElementsFold(ownerKey, elements, onCommit) {
+  cancelFoldAnimationFor(ownerKey)
+  const visibleEls = (elements || []).filter((el) => {
+    if (!el || !el.isConnected) return false
+    const cs = window.getComputedStyle(el)
+    if (cs.display === 'none') return false
+    return el.getBoundingClientRect().height > 0.5
+  })
+
+  if (visibleEls.length === 0 || typeof Element.prototype.animate !== 'function') {
+    onCommit?.()
+    return
+  }
+
+  const animatedEls = visibleEls.slice(0, MAX_FOLD_ANIMATED_BLOCKS)
+  const session = { cancelled: false, anims: [], fallbackTimer: null }
+  activeFoldAnimSessions.set(ownerKey, session)
+
+  const snapshots = animatedEls.map((el) => {
+    const rect = el.getBoundingClientRect()
+    const cs = window.getComputedStyle(el)
+    return {
+      el,
+      height: rect.height,
+      marginTop: cs.marginTop,
+      marginBottom: cs.marginBottom,
+      paddingTop: cs.paddingTop,
+      paddingBottom: cs.paddingBottom,
+    }
+  })
+
+  const promises = []
+  for (const snap of snapshots) {
+    // 1. 几何高度平滑收拢（零文字挤压：透明度会先一步淡出）
+    const geomAnim = snap.el.animate(
+      [
+        {
+          height: `${snap.height}px`,
+          marginTop: snap.marginTop,
+          marginBottom: snap.marginBottom,
+          paddingTop: snap.paddingTop,
+          paddingBottom: snap.paddingBottom,
+          transform: 'translateY(0)',
+        },
+        {
+          height: '0px',
+          marginTop: '0px',
+          marginBottom: '0px',
+          paddingTop: '0px',
+          paddingBottom: '0px',
+          transform: 'translateY(-4px)',
+        },
+      ],
+      {
+        duration: FOLD_OUT_DURATION,
+        easing: FOLD_OUT_EASING,
+        fill: 'forwards',
+      }
+    )
+    // 2. 透明度略快一步淡出，避免裁剪到半截文字的廉价感
+    const opacityAnim = snap.el.animate(
+      [{ opacity: 1 }, { opacity: 0 }],
+      {
+        duration: FOLD_OUT_OPACITY_DURATION,
+        easing: 'ease-out',
+        fill: 'forwards',
+      }
+    )
+    session.anims.push(geomAnim, opacityAnim)
+    promises.push(geomAnim.finished.catch(() => {}))
+  }
+
+  let finished = false
+  const finalize = () => {
+    if (finished || session.cancelled) return
+    finished = true
+    clearTimeout(session.fallbackTimer)
+    if (activeFoldAnimSessions.get(ownerKey) === session) {
+      activeFoldAnimSessions.delete(ownerKey)
+    }
+    onCommit?.()
+    for (const anim of session.anims) {
+      try {
+        anim.cancel()
+      } catch {}
+    }
+  }
+
+  Promise.all(promises).then(finalize)
+  session.fallbackTimer = setTimeout(finalize, FOLD_OUT_DURATION + 70)
+}
+
+export function animateElementsUnfold(ownerKey, elements, onDone) {
+  cancelFoldAnimationFor(ownerKey)
+  const visibleEls = (elements || []).filter((el) => {
+    if (!el || !el.isConnected) return false
+    const cs = window.getComputedStyle(el)
+    if (cs.display === 'none') return false
+    return el.getBoundingClientRect().height > 0.5
+  })
+
+  if (visibleEls.length === 0 || typeof Element.prototype.animate !== 'function') {
+    onDone?.()
+    return
+  }
+
+  const animatedEls = visibleEls.slice(0, MAX_FOLD_ANIMATED_BLOCKS)
+  const session = { cancelled: false, anims: [], fallbackTimer: null }
+  activeFoldAnimSessions.set(ownerKey, session)
+
+  const snapshots = animatedEls.map((el) => {
+    const rect = el.getBoundingClientRect()
+    const cs = window.getComputedStyle(el)
+    return {
+      el,
+      height: rect.height,
+      marginTop: cs.marginTop,
+      marginBottom: cs.marginBottom,
+      paddingTop: cs.paddingTop,
+      paddingBottom: cs.paddingBottom,
+    }
+  })
+
+  const promises = []
+  for (const snap of snapshots) {
+    // 1. 高度与轻位移使用 Apple 快启慢收曲线平滑舒展
+    const geomAnim = snap.el.animate(
+      [
+        {
+          height: '0px',
+          marginTop: '0px',
+          marginBottom: '0px',
+          paddingTop: '0px',
+          paddingBottom: '0px',
+          transform: 'translateY(-6px)',
+        },
+        {
+          height: `${snap.height}px`,
+          marginTop: snap.marginTop,
+          marginBottom: snap.marginBottom,
+          paddingTop: snap.paddingTop,
+          paddingBottom: snap.paddingBottom,
+          transform: 'translateY(0)',
+        },
+      ],
+      {
+        duration: FOLD_IN_DURATION,
+        easing: FOLD_IN_EASING,
+      }
+    )
+    // 2. 透明度略快一步透亮，呈现轻盈舒展的果味手感
+    const opacityAnim = snap.el.animate(
+      [{ opacity: 0 }, { opacity: 1 }],
+      {
+        duration: FOLD_IN_OPACITY_DURATION,
+        easing: 'ease-out',
+      }
+    )
+    session.anims.push(geomAnim, opacityAnim)
+    promises.push(geomAnim.finished.catch(() => {}))
+  }
+
+  let finished = false
+  const cleanup = () => {
+    if (finished || session.cancelled) return
+    finished = true
+    clearTimeout(session.fallbackTimer)
+    if (activeFoldAnimSessions.get(ownerKey) === session) {
+      activeFoldAnimSessions.delete(ownerKey)
+    }
+    for (const anim of session.anims) {
+      try {
+        anim.cancel()
+      } catch {}
+    }
+    onDone?.()
+  }
+
+  Promise.all(promises).then(cleanup)
+  session.fallbackTimer = setTimeout(cleanup, FOLD_IN_DURATION + 70)
+}
+
+export function animatePageFadeFold(ownerKey, el, collapsing, onDone) {
+  cancelFoldAnimationFor(ownerKey)
+  if (!el || !el.isConnected || typeof Element.prototype.animate !== 'function') {
+    onDone?.()
+    return
+  }
+
+  const session = { cancelled: false, anims: [], fallbackTimer: null }
+  activeFoldAnimSessions.set(ownerKey, session)
+  const duration = collapsing ? FOLD_OUT_DURATION : FOLD_IN_DURATION
+  const anim = el.animate(
+    collapsing
+      ? [
+          { opacity: 1, transform: 'translateY(0) scale(1)' },
+          { opacity: 0, transform: 'translateY(-8px) scale(0.985)' },
+        ]
+      : [
+          { opacity: 0, transform: 'translateY(-8px) scale(0.985)' },
+          { opacity: 1, transform: 'translateY(0) scale(1)' },
+        ],
+    {
+      duration,
+      easing: collapsing ? FOLD_OUT_EASING : FOLD_IN_EASING,
+      fill: collapsing ? 'forwards' : 'none',
+    }
+  )
+  session.anims.push(anim)
+
+  let finished = false
+  const finalize = () => {
+    if (finished || session.cancelled) return
+    finished = true
+    clearTimeout(session.fallbackTimer)
+    if (activeFoldAnimSessions.get(ownerKey) === session) {
+      activeFoldAnimSessions.delete(ownerKey)
+    }
+    onDone?.()
+    if (collapsing) {
+      try {
+        anim.cancel()
+      } catch {}
+    }
+  }
+
+  anim.finished.catch(() => {}).then(finalize)
+  session.fallbackTimer = setTimeout(finalize, duration + 60)
+}
+
+function collectHeadingSectionSiblings(headingWrapperEl, headingLevel) {
+  const result = []
+  let sibling = headingWrapperEl?.nextElementSibling
+  while (sibling) {
+    if (sibling.classList.contains('foldable-heading-row')) {
+      const m = sibling.className.match(/\blevel-(\d)\b/)
+      const sibLevel = m ? Number(m[1]) : 1
+      if (sibLevel <= headingLevel) break
+    }
+    if (!sibling.classList.contains('folded-block-hidden')) {
+      result.push(sibling)
+    }
+    sibling = sibling.nextElementSibling
+  }
+  return result
+}
+
+/**
  * 4. 可折叠 H1 / H2 / H3 标题扩展：
  *    - 标题左侧显示小三角（展开 ▾ / 收起圆角方底 ▸）
- *    - 单击隐藏该标题下方直到下一个同级/更高级标题之间的全部内容，不污染原 .md 文件
+ *    - 单击平滑折叠/展开该标题下方直到下一个同级/更高级标题之间的全部内容，不污染原 .md 文件
  */
 const headingFoldKey = new PluginKey('headingFold')
 
@@ -628,14 +1033,76 @@ export const FoldableHeading = Heading.configure({
           e.preventDefault()
           e.stopPropagation()
           const pos = typeof getPos === 'function' ? getPos() : null
-          if (typeof pos === 'number') {
-            const nextFolded = !currentNode.attrs.folded
-            const tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
-              ...currentNode.attrs,
-              folded: nextFolded,
+          if (typeof pos !== 'number') return
+
+          const pluginState = headingFoldKey.getState(editor.view.state)
+          const isCollapsing = Boolean(pluginState?.collapsing?.has(pos))
+          const isVisuallyFolded = Boolean(currentNode.attrs.folded) || isCollapsing
+          const nextFolded = !isVisuallyFolded
+
+          if (nextFolded) {
+            const siblingsToHide = collectHeadingSectionSiblings(wrapper, level)
+            if (siblingsToHide.length === 0) {
+              const tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
+                ...currentNode.attrs,
+                folded: true,
+              })
+              tr.setMeta('headingFoldOnly', true)
+              tr.setMeta('preserveScroll', true)
+              editor.view.dispatch(tr)
+              return
+            }
+
+            // 先由 ProseMirror 合法下发 is-collapsing 与 fold-animating（绝不手动改 DOM class）
+            const startTr = editor.view.state.tr
+            startTr.setMeta(headingFoldKey, { type: 'startCollapse', pos })
+            startTr.setMeta('headingFoldOnly', true)
+            startTr.setMeta('preserveScroll', true)
+            editor.view.dispatch(startTr)
+
+            animateElementsFold(wrapper, siblingsToHide, () => {
+              const livePos = typeof getPos === 'function' ? getPos() : pos
+              if (typeof livePos !== 'number') return
+              const liveNode = editor.view.state.doc.nodeAt(livePos)
+              if (!liveNode || liveNode.type.name !== 'heading') return
+              const commitTr = editor.view.state.tr.setNodeMarkup(livePos, undefined, {
+                ...liveNode.attrs,
+                folded: true,
+              })
+              commitTr.setMeta(headingFoldKey, { type: 'clearAnim', pos: livePos })
+              commitTr.setMeta('headingFoldOnly', true)
+              commitTr.setMeta('preserveScroll', true)
+              editor.view.dispatch(commitTr)
             })
-            tr.setMeta('headingFoldOnly', true)
-            editor.view.dispatch(tr)
+          } else {
+            cancelFoldAnimationFor(wrapper)
+            const livePos = typeof getPos === 'function' ? getPos() : pos
+            if (typeof livePos !== 'number') return
+            const liveNode = editor.view.state.doc.nodeAt(livePos)
+            if (!liveNode || liveNode.type.name !== 'heading') return
+
+            let expandTr = editor.view.state.tr
+            if (liveNode.attrs.folded) {
+              expandTr = expandTr.setNodeMarkup(livePos, undefined, {
+                ...liveNode.attrs,
+                folded: false,
+              })
+            }
+            expandTr.setMeta(headingFoldKey, { type: 'startExpand', pos: livePos })
+            expandTr.setMeta('headingFoldOnly', true)
+            expandTr.setMeta('preserveScroll', true)
+            editor.view.dispatch(expandTr)
+
+            const siblingsToShow = collectHeadingSectionSiblings(wrapper, level)
+            animateElementsUnfold(wrapper, siblingsToShow, () => {
+              const donePos = typeof getPos === 'function' ? getPos() : livePos
+              if (typeof donePos !== 'number') return
+              const doneTr = editor.view.state.tr
+              doneTr.setMeta(headingFoldKey, { type: 'clearAnim', pos: donePos })
+              doneTr.setMeta('headingFoldOnly', true)
+              doneTr.setMeta('preserveScroll', true)
+              editor.view.dispatch(doneTr)
+            })
           }
         })
         wrapper.appendChild(toggleBtn)
@@ -666,9 +1133,10 @@ export const FoldableHeading = Heading.configure({
   },
 
   addProseMirrorPlugins() {
-    function buildFoldDecorations(doc) {
+    function buildFoldDecorations(doc, collapsingSet, expandingSet) {
       const decos = []
       let hiddenUntilLevel = null
+      let animUntilLevel = null
 
       doc.forEach((child, offset) => {
         if (child.type.name === 'heading') {
@@ -676,19 +1144,46 @@ export const FoldableHeading = Heading.configure({
           if (hiddenUntilLevel !== null && lvl <= hiddenUntilLevel) {
             hiddenUntilLevel = null
           }
+          if (animUntilLevel !== null && lvl <= animUntilLevel) {
+            animUntilLevel = null
+          }
           if (hiddenUntilLevel !== null) {
             decos.push(
               Decoration.node(offset, offset + child.nodeSize, {
                 class: 'folded-block-hidden',
               })
             )
-          } else if (child.attrs.folded && lvl <= 3) {
-            hiddenUntilLevel = lvl
+          } else {
+            if (animUntilLevel !== null) {
+              decos.push(
+                Decoration.node(offset, offset + child.nodeSize, {
+                  class: 'fold-animating',
+                })
+              )
+            }
+            if (child.attrs.folded && lvl <= 3) {
+              hiddenUntilLevel = lvl
+            } else if (lvl <= 3 && collapsingSet.has(offset)) {
+              decos.push(
+                Decoration.node(offset, offset + child.nodeSize, {
+                  class: 'is-collapsing',
+                })
+              )
+              animUntilLevel = lvl
+            } else if (lvl <= 3 && expandingSet.has(offset)) {
+              animUntilLevel = lvl
+            }
           }
         } else if (hiddenUntilLevel !== null) {
           decos.push(
             Decoration.node(offset, offset + child.nodeSize, {
               class: 'folded-block-hidden',
+            })
+          )
+        } else if (animUntilLevel !== null) {
+          decos.push(
+            Decoration.node(offset, offset + child.nodeSize, {
+              class: 'fold-animating',
             })
           )
         }
@@ -697,27 +1192,69 @@ export const FoldableHeading = Heading.configure({
       return DecorationSet.create(doc, decos)
     }
 
-      return [
-        new Plugin({
-          key: headingFoldKey,
-          state: {
-            init(_, { doc }) {
-              return buildFoldDecorations(doc)
-            },
-            apply(tr, old) {
-              return tr.docChanged || tr.getMeta('headingFoldOnly')
-                ? buildFoldDecorations(tr.doc)
-                : old
-            },
+    function mapPosSet(set, mapping) {
+      if (!set || set.size === 0) return new Set()
+      const next = new Set()
+      for (const p of set) {
+        const mapped = mapping.map(p, 1)
+        if (mapped >= 0) next.add(mapped)
+      }
+      return next
+    }
+
+    return [
+      new Plugin({
+        key: headingFoldKey,
+        state: {
+          init(_, { doc }) {
+            const collapsing = new Set()
+            const expanding = new Set()
+            return {
+              collapsing,
+              expanding,
+              decorations: buildFoldDecorations(doc, collapsing, expanding),
+            }
           },
-          props: {
-            decorations(state) {
-              return this.getState(state)
-            },
+          apply(tr, pluginState) {
+            const meta = tr.getMeta(headingFoldKey)
+            let collapsing = tr.docChanged ? mapPosSet(pluginState.collapsing, tr.mapping) : pluginState.collapsing
+            let expanding = tr.docChanged ? mapPosSet(pluginState.expanding, tr.mapping) : pluginState.expanding
+            let changed = tr.docChanged || Boolean(tr.getMeta('headingFoldOnly'))
+
+            if (meta) {
+              collapsing = new Set(collapsing)
+              expanding = new Set(expanding)
+              if (meta.type === 'startCollapse' && typeof meta.pos === 'number') {
+                expanding.delete(meta.pos)
+                collapsing.add(meta.pos)
+                changed = true
+              } else if (meta.type === 'startExpand' && typeof meta.pos === 'number') {
+                collapsing.delete(meta.pos)
+                expanding.add(meta.pos)
+                changed = true
+              } else if (meta.type === 'clearAnim' && typeof meta.pos === 'number') {
+                collapsing.delete(meta.pos)
+                expanding.delete(meta.pos)
+                changed = true
+              }
+            }
+
+            if (!changed) return pluginState
+            return {
+              collapsing,
+              expanding,
+              decorations: buildFoldDecorations(tr.doc, collapsing, expanding),
+            }
           },
-        }),
-      ]
-    },
+        },
+        props: {
+          decorations(state) {
+            return this.getState(state)?.decorations || DecorationSet.empty
+          },
+        },
+      }),
+    ]
+  },
   })
 
 // MARK: - 5. 网页元信息总线 + Notion 风格「提及（Mention）」与「书签卡片（Bookmark）」节点
@@ -873,10 +1410,13 @@ export function createLinkMention({ onOpenLink, onRequestMeta, onHoverNode }) {
         const syncRender = (meta) => {
           const url = currentNode.attrs.url || ''
           const cached = meta || getCachedLinkMeta(url)
-          const title = (!isUrlLikeTitle(currentNode.attrs.title, url) ? currentNode.attrs.title : '')
+          let title = (!isUrlLikeTitle(currentNode.attrs.title, url) ? currentNode.attrs.title : '')
             || cached?.title
             || extractDomainName(url)
             || url
+          if (/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com(?:\/|$)/i.test(url || '') && String(title || '').trim().toLowerCase() === 'x') {
+            title = 'Twitter'
+          }
 
           renderFaviconEl(iconWrap, cached?.faviconDataUrl)
           titleEl.textContent = title
@@ -1067,10 +1607,13 @@ export function createLinkBookmark({ onOpenLink, onRequestMeta, onHoverNode }) {
         const syncRender = (meta) => {
           const url = currentNode.attrs.url || ''
           const cached = meta || getCachedLinkMeta(url)
-          const title = (!isUrlLikeTitle(currentNode.attrs.title, url) ? currentNode.attrs.title : '')
+          let title = (!isUrlLikeTitle(currentNode.attrs.title, url) ? currentNode.attrs.title : '')
             || cached?.title
             || extractDomainName(url)
             || url
+          if (/^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com(?:\/|$)/i.test(url || '') && String(title || '').trim().toLowerCase() === 'x') {
+            title = 'Twitter'
+          }
           const desc = cached?.description || ''
 
           renderFaviconEl(iconWrap, cached?.faviconDataUrl)
@@ -2373,5 +2916,534 @@ export const ObsidianBlockId = Extension.create({
         },
       },
     ]
+  },
+})
+
+// MARK: - 11. Notion 风格折叠列表（标准 Markdown 缩进列表 + 本地记忆折叠态）
+
+const FOLDED_LIST_STORAGE_KEY = 'obsidianNotes.foldedListItems.v1'
+const foldableListPluginKey = new PluginKey('foldableList')
+
+function readAllFoldedListMap() {
+  try {
+    const raw = window.localStorage?.getItem(FOLDED_LIST_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function readFoldedSetForNote(noteKey) {
+  if (!noteKey) return new Set()
+  const map = readAllFoldedListMap()
+  const list = map[noteKey]
+  return new Set(Array.isArray(list) ? list : [])
+}
+
+function writeFoldedSetForNote(noteKey, foldedSet) {
+  if (!noteKey) return
+  try {
+    const map = readAllFoldedListMap()
+    const items = Array.from(foldedSet).slice(0, 200)
+    if (items.length > 0) {
+      map[noteKey] = items
+    } else {
+      delete map[noteKey]
+    }
+    window.localStorage?.setItem(FOLDED_LIST_STORAGE_KEY, JSON.stringify(map))
+  } catch {}
+}
+
+function buildFoldableListDecorations(doc, foldedSet, collapsingSet, expandingSet) {
+  const decorations = []
+  const seenCounts = new Map()
+
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'listItem' || node.childCount <= 1) return
+
+    const rawTitle = (node.firstChild?.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120)
+    const occ = seenCounts.get(rawTitle) || 0
+    seenCounts.set(rawTitle, occ + 1)
+    const itemKey = `${rawTitle}::${occ}`
+    const isFolded = foldedSet.has(itemKey)
+    const isCollapsing = !isFolded && collapsingSet?.has(itemKey)
+    const isExpanding = !isFolded && !isCollapsing && expandingSet?.has(itemKey)
+
+    const classes = ['has-foldable-children']
+    if (isFolded) classes.push('is-folded')
+    else if (isCollapsing) classes.push('is-collapsing')
+    else if (isExpanding) classes.push('is-expanding')
+
+    decorations.push(
+      Decoration.node(pos, pos + node.nodeSize, {
+        class: classes.join(' '),
+      })
+    )
+
+    decorations.push(
+      Decoration.widget(
+        pos + 1,
+        (view) => {
+          const btn = document.createElement('button')
+          btn.type = 'button'
+          btn.className = 'list-fold-btn'
+          btn.contentEditable = 'false'
+          btn.setAttribute('aria-label', isFolded ? tEditor('展开列表', 'Expand list') : tEditor('折叠列表', 'Collapse list'))
+          btn.innerHTML = `<svg width="9" height="9" viewBox="0 0 10 10" fill="none"><path d="M1.8 3.1C1.45 2.65 1.77 2 2.34 2H7.66C8.23 2 8.55 2.65 8.2 3.1L5.54 7.35C5.27 7.72 4.73 7.72 4.46 7.35L1.8 3.1Z" fill="currentColor"/></svg>`
+          btn.addEventListener('mousedown', (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            const li = btn.closest('li.has-foldable-children')
+            const getFoldableChildren = (listItemEl) => {
+              if (!listItemEl) return []
+              const firstP = Array.from(listItemEl.children).find((el) => el.tagName === 'P')
+              return Array.from(listItemEl.children).filter(
+                (el) => !el.classList.contains('list-fold-btn') && el !== firstP
+              )
+            }
+            const dispatchListMeta = (payload) => {
+              const tr = view.state.tr
+              tr.setMeta(foldableListPluginKey, payload)
+              tr.setMeta('listFoldOnly', true)
+              tr.setMeta('preserveScroll', true)
+              view.dispatch(tr)
+            }
+
+            if (!li) {
+              dispatchListMeta({ type: 'toggle', key: itemKey })
+              return
+            }
+
+            const pluginState = foldableListPluginKey.getState(view.state)
+            const currentlyFolded = Boolean(pluginState?.foldedSet?.has(itemKey) || pluginState?.collapsingSet?.has(itemKey))
+
+            if (!currentlyFolded) {
+              // 1. 先由 ProseMirror 合法下发 is-collapsing（三角立刻旋转、子项 overflow: hidden，绝不触发 DOMObserver）
+              dispatchListMeta({ type: 'startCollapse', key: itemKey })
+              const childrenToHide = getFoldableChildren(li)
+              animateElementsFold(li, childrenToHide, () => {
+                dispatchListMeta({ type: 'finishCollapse', key: itemKey })
+              })
+            } else {
+              cancelFoldAnimationFor(li)
+              // 1. 立刻展开并合法挂上 is-expanding
+              dispatchListMeta({ type: 'startExpand', key: itemKey })
+              const childrenToShow = getFoldableChildren(li)
+              animateElementsUnfold(li, childrenToShow, () => {
+                dispatchListMeta({ type: 'clearAnim', key: itemKey })
+              })
+            }
+          })
+          return btn
+        },
+        {
+          side: -1,
+          ignoreSelection: true,
+          key: `list-fold-${itemKey}`,
+        }
+      )
+    )
+  })
+
+  return DecorationSet.create(doc, decorations)
+}
+
+export function setFoldableListNoteKey(editor, noteKey) {
+  if (!editor || editor.isDestroyed) return
+  const tr = editor.state.tr
+  tr.setMeta(foldableListPluginKey, { type: 'loadNote', noteKey: String(noteKey || '') })
+  tr.setMeta('listFoldOnly', true)
+  tr.setMeta('preserveScroll', true)
+  editor.view.dispatch(tr)
+}
+
+export function unfoldListItemsContainingPos(editor, targetPos) {
+  if (!editor || editor.isDestroyed) return false
+  const { state } = editor
+  const pluginState = foldableListPluginKey.getState(state)
+  if (!pluginState || !pluginState.foldedSet || pluginState.foldedSet.size === 0) return false
+
+  const seenCounts = new Map()
+  const keysToUnfold = []
+  state.doc.descendants((node, pos) => {
+    if (node.type.name !== 'listItem' || node.childCount <= 1) return
+    const rawTitle = (node.firstChild?.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120)
+    const occ = seenCounts.get(rawTitle) || 0
+    seenCounts.set(rawTitle, occ + 1)
+    const itemKey = `${rawTitle}::${occ}`
+    if (pluginState.foldedSet.has(itemKey) && targetPos >= pos && targetPos <= pos + node.nodeSize) {
+      keysToUnfold.push(itemKey)
+    }
+  })
+
+  if (keysToUnfold.length === 0) return false
+  const tr = state.tr
+  tr.setMeta(foldableListPluginKey, { type: 'unfoldKeys', keys: keysToUnfold })
+  tr.setMeta('listFoldOnly', true)
+  tr.setMeta('preserveScroll', true)
+  editor.view.dispatch(tr)
+  return true
+}
+
+export const FoldableList = Extension.create({
+  name: 'foldableList',
+
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: foldableListPluginKey,
+        state: {
+          init(_config, state) {
+            const noteKey = ''
+            const foldedSet = new Set()
+            const collapsingSet = new Set()
+            const expandingSet = new Set()
+            return {
+              noteKey,
+              foldedSet,
+              collapsingSet,
+              expandingSet,
+              decorations: buildFoldableListDecorations(state.doc, foldedSet, collapsingSet, expandingSet),
+            }
+          },
+          apply(tr, pluginState, _oldState, newState) {
+            const meta = tr.getMeta(foldableListPluginKey)
+            let { noteKey, foldedSet, collapsingSet, expandingSet } = pluginState
+            let changed = tr.docChanged
+
+            if (meta?.type === 'loadNote') {
+              noteKey = meta.noteKey || ''
+              foldedSet = readFoldedSetForNote(noteKey)
+              collapsingSet = new Set()
+              expandingSet = new Set()
+              changed = true
+            } else if (meta?.type === 'toggle' && meta.key) {
+              const next = new Set(foldedSet)
+              if (next.has(meta.key)) next.delete(meta.key)
+              else next.add(meta.key)
+              foldedSet = next
+              collapsingSet = new Set(collapsingSet)
+              collapsingSet.delete(meta.key)
+              expandingSet = new Set(expandingSet)
+              expandingSet.delete(meta.key)
+              writeFoldedSetForNote(noteKey, foldedSet)
+              changed = true
+            } else if (meta?.type === 'startCollapse' && meta.key) {
+              collapsingSet = new Set(collapsingSet)
+              collapsingSet.add(meta.key)
+              expandingSet = new Set(expandingSet)
+              expandingSet.delete(meta.key)
+              changed = true
+            } else if (meta?.type === 'finishCollapse' && meta.key) {
+              const next = new Set(foldedSet)
+              next.add(meta.key)
+              foldedSet = next
+              collapsingSet = new Set(collapsingSet)
+              collapsingSet.delete(meta.key)
+              expandingSet = new Set(expandingSet)
+              expandingSet.delete(meta.key)
+              writeFoldedSetForNote(noteKey, foldedSet)
+              changed = true
+            } else if (meta?.type === 'startExpand' && meta.key) {
+              const next = new Set(foldedSet)
+              next.delete(meta.key)
+              foldedSet = next
+              collapsingSet = new Set(collapsingSet)
+              collapsingSet.delete(meta.key)
+              expandingSet = new Set(expandingSet)
+              expandingSet.add(meta.key)
+              writeFoldedSetForNote(noteKey, foldedSet)
+              changed = true
+            } else if (meta?.type === 'clearAnim' && meta.key) {
+              if (collapsingSet.has(meta.key) || expandingSet.has(meta.key)) {
+                collapsingSet = new Set(collapsingSet)
+                collapsingSet.delete(meta.key)
+                expandingSet = new Set(expandingSet)
+                expandingSet.delete(meta.key)
+                changed = true
+              }
+            } else if (meta?.type === 'unfoldKeys' && Array.isArray(meta.keys) && meta.keys.length > 0) {
+              const next = new Set(foldedSet)
+              let removed = false
+              for (const k of meta.keys) {
+                if (next.delete(k)) removed = true
+              }
+              if (removed) {
+                foldedSet = next
+                writeFoldedSetForNote(noteKey, foldedSet)
+                changed = true
+              }
+            }
+
+            if (!changed) return pluginState
+            return {
+              noteKey,
+              foldedSet,
+              collapsingSet,
+              expandingSet,
+              decorations: buildFoldableListDecorations(newState.doc, foldedSet, collapsingSet, expandingSet),
+            }
+          },
+        },
+        props: {
+          decorations(state) {
+            return this.getState(state)?.decorations || DecorationSet.empty
+          },
+        },
+      }),
+    ]
+  },
+})
+
+// MARK: - 11. 多状态圆形任务复选框（Obsidian 标准语法：[ ] / [/] / [!] / [x] / [-]）
+// - 普通左键单击：直接完成 ⇄ 待办（保留 ✅ YYYY-MM-DD 自动记录）
+// - 按住 ⌥ (Option) + 左键单击：静默循环切换 待办 → 进行中(蓝) → 紧急重要(红) → 已取消(灰) → 待办
+
+const VALID_TASK_STATUSES = new Set(['todo', 'in_progress', 'urgent', 'done', 'cancelled'])
+const TASK_ALT_CYCLE = ['todo', 'in_progress', 'urgent', 'cancelled']
+
+const TASK_STATUS_META = {
+  todo: {
+    zh: '待办',
+    en: 'Todo',
+    svg: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="var(--task-bg)" stroke="currentColor" stroke-width="1.85"/></svg>`,
+  },
+  in_progress: {
+    zh: '进行中',
+    en: 'In Progress',
+    svg: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="var(--task-bg)" stroke="currentColor" stroke-width="1.85"/><path d="M10 10V4.8A5.2 5.2 0 1 1 4.8 10Z" fill="currentColor"/></svg>`,
+  },
+  urgent: {
+    zh: '紧急重要',
+    en: 'Urgent',
+    svg: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="var(--task-bg)" stroke="currentColor" stroke-width="1.85"/><path d="M10 6V10.6" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/><circle cx="10" cy="13.8" r="1.15" fill="currentColor"/></svg>`,
+  },
+  done: {
+    zh: '已完成',
+    en: 'Done',
+    svg: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="var(--task-bg)" stroke="currentColor" stroke-width="1.85"/><path d="M6.4 10.3L8.8 12.7L13.8 7.5" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+  cancelled: {
+    zh: '已取消',
+    en: 'Cancelled',
+    svg: `<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="var(--task-bg)" stroke="currentColor" stroke-width="1.85"/><path d="M6.5 10H13.5" stroke="currentColor" stroke-width="2.0" stroke-linecap="round"/></svg>`,
+  },
+}
+
+function normalizeTaskStatus(attrs) {
+  const raw = attrs?.status
+  if (raw && VALID_TASK_STATUSES.has(raw)) {
+    return raw
+  }
+  return attrs?.checked ? 'done' : 'todo'
+}
+
+function buildTaskStatusTooltip(status) {
+  const meta = TASK_STATUS_META[status] || TASK_STATUS_META.todo
+  const label = isZhLocale() ? meta.zh : meta.en
+  if (status === 'done') {
+    return tEditor(
+      `当前：${label} · 点击恢复待办 · ⌥+点击切换状态`,
+      `Status: ${label} · Click to reopen · ⌥+Click to cycle status`
+    )
+  }
+  return tEditor(
+    `当前：${label} · 点击完成 · ⌥+点击切换状态`,
+    `Status: ${label} · Click to complete · ⌥+Click to cycle status`
+  )
+}
+
+export function refreshTaskStatusLocaleLabels() {
+  document.querySelectorAll('.task-status-btn[data-status]').forEach((btn) => {
+    const status = btn.getAttribute('data-status') || 'todo'
+    const tip = buildTaskStatusTooltip(status)
+    btn.title = tip
+    btn.setAttribute('aria-label', tip)
+  })
+}
+
+const taskInputRegex = /^\s*(\[([ xX\/!-])?\])\s$/
+
+export const ObsidianTaskItem = TaskItem.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      status: {
+        default: 'todo',
+        keepOnSplit: false,
+        parseHTML: (element) => {
+          const raw = element.getAttribute('data-status')
+          if (raw && VALID_TASK_STATUSES.has(raw)) return raw
+          const dataChecked = element.getAttribute('data-checked')
+          return dataChecked === '' || dataChecked === 'true' ? 'done' : 'todo'
+        },
+        renderHTML: (attributes) => ({
+          'data-status': normalizeTaskStatus(attributes),
+        }),
+      },
+    }
+  },
+
+  renderHTML({ node, HTMLAttributes }) {
+    const status = normalizeTaskStatus(node.attrs)
+    const checked = status === 'done'
+    return [
+      'li',
+      mergeAttributes(this.options.HTMLAttributes, HTMLAttributes, {
+        'data-type': this.name,
+        'data-checked': checked ? 'true' : 'false',
+        'data-status': status,
+      }),
+      [
+        'label',
+        [
+          'button',
+          {
+            type: 'button',
+            class: 'task-status-btn',
+            'data-status': status,
+          },
+        ],
+      ],
+      ['div', 0],
+    ]
+  },
+
+  addInputRules() {
+    return [
+      wrappingInputRule({
+        find: taskInputRegex,
+        type: this.type,
+        getAttributes: (match) => {
+          const flag = (match[2] || ' ').toLowerCase()
+          const map = {
+            ' ': 'todo',
+            x: 'done',
+            '/': 'in_progress',
+            '!': 'urgent',
+            '-': 'cancelled',
+          }
+          const status = map[flag] || 'todo'
+          return {
+            checked: status === 'done',
+            status,
+          }
+        },
+      }),
+    ]
+  },
+
+  addNodeView() {
+    return ({ node, HTMLAttributes, getPos, editor }) => {
+      const listItem = document.createElement('li')
+      const checkboxWrapper = document.createElement('label')
+      const statusBtn = document.createElement('button')
+      const content = document.createElement('div')
+
+      checkboxWrapper.contentEditable = 'false'
+      statusBtn.type = 'button'
+      statusBtn.className = 'task-status-btn'
+      statusBtn.setAttribute('role', 'checkbox')
+
+      let currentNode = node
+      let popTimer = null
+
+      const syncVisual = (targetNode, animate = false) => {
+        const status = normalizeTaskStatus(targetNode.attrs)
+        const checked = status === 'done'
+        const meta = TASK_STATUS_META[status] || TASK_STATUS_META.todo
+        const tip = buildTaskStatusTooltip(status)
+
+        listItem.dataset.type = this.name
+        listItem.dataset.checked = checked ? 'true' : 'false'
+        listItem.dataset.status = status
+
+        statusBtn.dataset.status = status
+        statusBtn.setAttribute('aria-checked', checked ? 'true' : 'false')
+        statusBtn.title = tip
+        statusBtn.setAttribute('aria-label', tip)
+        if (statusBtn.dataset.renderedStatus !== status) {
+          statusBtn.dataset.renderedStatus = status
+          statusBtn.innerHTML = meta.svg
+          if (animate) {
+            statusBtn.classList.remove('is-popping')
+            void statusBtn.offsetWidth
+            statusBtn.classList.add('is-popping')
+            clearTimeout(popTimer)
+            popTimer = setTimeout(() => statusBtn.classList.remove('is-popping'), 240)
+          }
+        }
+      }
+
+      statusBtn.addEventListener('mousedown', (event) => {
+        event.preventDefault()
+      })
+
+      statusBtn.addEventListener('click', (event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!editor.isEditable || typeof getPos !== 'function') return
+
+        const pos = getPos()
+        if (typeof pos !== 'number') return
+        const liveNode = editor.state.doc.nodeAt(pos)
+        if (!liveNode || liveNode.type.name !== this.name) return
+
+        const currentStatus = normalizeTaskStatus(liveNode.attrs)
+        let nextStatus = 'done'
+
+        if (event.altKey) {
+          // ⌥ + 左键单击：静默循环切换 待办 → 进行中(蓝) → 紧急重要(红) → 已取消(灰) → 待办
+          // 若当前为已完成，直接切入「进行中」
+          if (currentStatus === 'done') {
+            nextStatus = 'in_progress'
+          } else {
+            const idx = TASK_ALT_CYCLE.indexOf(currentStatus)
+            nextStatus = TASK_ALT_CYCLE[(idx + 1) % TASK_ALT_CYCLE.length]
+          }
+        } else {
+          // 默认普通左键单击：直接完成 ⇄ 恢复待办
+          nextStatus = currentStatus === 'done' ? 'todo' : 'done'
+        }
+
+        const nextChecked = nextStatus === 'done'
+        const tr = editor.state.tr
+        tr.setNodeAttribute(pos, 'status', nextStatus)
+        if (Boolean(liveNode.attrs.checked) !== nextChecked) {
+          tr.setNodeAttribute(pos, 'checked', nextChecked)
+        }
+        tr.setMeta('preserveScroll', true)
+        editor.view.dispatch(tr)
+      })
+
+      Object.entries(this.options.HTMLAttributes).forEach(([key, value]) => {
+        listItem.setAttribute(key, value)
+      })
+      Object.entries(HTMLAttributes).forEach(([key, value]) => {
+        listItem.setAttribute(key, value)
+      })
+
+      syncVisual(node, false)
+      checkboxWrapper.append(statusBtn)
+      listItem.append(checkboxWrapper, content)
+
+      return {
+        dom: listItem,
+        contentDOM: content,
+        update: (updatedNode) => {
+          if (updatedNode.type !== this.type) return false
+          const prevStatus = normalizeTaskStatus(currentNode.attrs)
+          const nextStatus = normalizeTaskStatus(updatedNode.attrs)
+          currentNode = updatedNode
+          syncVisual(updatedNode, prevStatus !== nextStatus)
+          return true
+        },
+        destroy: () => {
+          clearTimeout(popTimer)
+        },
+      }
+    }
   },
 })

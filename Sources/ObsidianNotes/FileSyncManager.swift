@@ -59,6 +59,7 @@ final class FileSyncManager: ObservableObject {
             lastSyncedBody = normalized
             lastWriteTimestamp = Date()
             LocalTaskActivityLog.shared.recordAddedTasks(previousMarkdown: previous, newMarkdown: normalized, fileURL: url)
+            LocalNoteChangeLog.shared.recordChanges(previousMarkdown: previous, newMarkdown: normalized, fileURL: url)
             fileMissing = false
             saveFailed = false
             pendingFailedBody = nil
@@ -176,12 +177,13 @@ final class FileSyncManager: ObservableObject {
         preservedFrontmatter = frontmatter
         lastSyncedBody = body
         LocalTaskActivityLog.shared.recordAddedTasks(previousMarkdown: previous, newMarkdown: body, fileURL: url)
+        LocalNoteChangeLog.shared.recordChanges(previousMarkdown: previous, newMarkdown: body, fileURL: url)
         syncHint = "已从外部更新"
         onExternalContentReload?(body)
     }
 
     /// 无损拆分 Obsidian YAML Frontmatter (`--- ... ---`)，兼容空属性块与闭合行尾空格
-    static func splitFrontmatter(_ text: String) -> (frontmatter: String, body: String) {
+    nonisolated static func splitFrontmatter(_ text: String) -> (frontmatter: String, body: String) {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
         guard lines.count >= 2,

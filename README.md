@@ -8,7 +8,7 @@
 
 <p><b>给 Mac 用的本地悬浮笔记本与待办工具，直接读写你的 Obsidian <code>.md</code> 文件。</b></p>
 
-<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.1-6E56CF?style=flat" alt="v0.8.1" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
+<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.5-6E56CF?style=flat" alt="v0.8.5" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
 
 <p align="center">
   <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><img src="assets/download-banner-zh.png" alt="下载 macOS 版 Obsidian Notes Universal" width="420" /></a>
@@ -74,24 +74,30 @@
   <img src="assets/preview-link-menu.png" alt="链接悬停 Liquid Glass 切换条：网址、提及、书签与改名" width="46%" />
 </p>
 
-### 4. 桌面待办同步、完成小绿点 & 顶部任务/笔记日历
-- **双向同步 + 极简小绿点**：勾掉 `- [ ]` 任务时，原 `.md` 文件自动写入 `✅ YYYY-MM-DD`（兼容 **Obsidian Tasks** 插件）；界面中自动将行尾日期视觉简化为悬挂小绿点（悬停即看具体完成日期），还可在 `⌘K` 一键隐藏已完成任务。
-- **顶部任务 & 当日笔记日历**：点击窗口顶栏居中标题展开 Liquid Glass 月历，以橙 / 蓝 / 绿三色小圆点汇总每日**笔记**、**新增/到期**与**完成**任务；点击任意笔记直达原文件，点击任意任务自动展开折叠标题并平滑滚动高亮定位到精确任务行。
+### 4. 多状态待办、定时日历提醒 & 顶部任务/笔记日历
+- **5 种圆形任务状态（Obsidian 标准语法）**：支持未完成 `[ ]`、进行中 `[/]`、重要 `[!]`、已完成 `[x]` 与已取消 `[-]`，勾掉完成时原 `.md` 文件自动写入 `✅ YYYY-MM-DD` 并在界面简化为悬挂小绿点，也可在 `⌘K` 一键隐藏已完成任务。
+- **定时任务日期/时间弹窗 & 到点主动提醒**：通过 `/` 菜单或单击行尾日历图标呼出原生 Liquid Glass 日期与时间选择浮层（支持快捷日期胶囊与精确时间预设）；行尾日历小图标按紧迫度自动变色，到点在屏幕右上角弹出原生 Liquid Glass 主动提醒卡片。
+- **顶部任务 & 当日笔记改动日历**：点击窗口顶栏居中标题展开 Liquid Glass 月历，以橙 / 蓝 / 绿三色圆点汇总每日**笔记**、**新增/到期**与**完成**任务；支持展开每篇笔记的当天逐行改动明细，点击任意任务或改动行自动展开折叠并平滑定位到精确行。
 
 <p align="center">
-  <img src="assets/preview-calendar.png" alt="顶部任务与当日笔记 Liquid Glass 日历" width="48%" />
+  <img src="assets/preview-due-picker.png" alt="定时任务原生 Liquid Glass 日期与时间选择弹窗" width="46%" />
+  &nbsp;&nbsp;
+  <img src="assets/preview-calendar.png" alt="顶部任务、当日笔记与逐行改动 Liquid Glass 日历" width="46%" />
 </p>
 
-### 5. 一键呼出、多窗分身与原生命令面板
-- **菜单栏常驻**：仅常驻顶部菜单栏，不占 Dock 位置。默认按 `⌥N` 弹出并置顶，再按一下淡出隐藏，不会退出软件。
-- **多窗口拆分**：按 `⇧⌘N` 把任意笔记拆成独立浮窗（如左边挂今日待办，右边开随手记事本），重命名与双链修改自动跨窗同步。
-- **命令面板与快速切换**：`⌘K` 新建今日笔记、重命名笔记、隐藏已完成任务、中英文自动加空格、胶囊分段调字号（`100% / 120% / 150%`）、改快捷键、切深浅色及免重启切换 **简体中文 / English**；`⌘P` 搜索并切换已置顶 / 已固定与文件夹内全部 `.md` 笔记。
-- **细节打磨**：上下滚动平滑渐隐（Scroll Edge Fade）；支持 macOS 15.2+ 原生 Apple Intelligence 写作工具与应用内自动检查更新。
+### 5. `⌘F` 液态玻璃查找、多窗分身与原生命令面板
+- **页内查找替换与全文检索**：按 `⌘F` 呼出悬浮液态玻璃查找栏（支持实时计数、双色高亮与展开替换）；按 `⌘P` 支持跨笔记正文全文搜索与上下文关键词高亮。
+- **菜单栏常驻 & 自由缩放**：仅常驻顶部菜单栏，默认按 `⌥N` 弹出并置顶、再按隐藏；支持四边/四角丝滑缩放以及底部外悬 `Auto-size` 胶囊一键自适应文档高度。
+- **多窗口拆分与命令面板**：按 `⇧⌘N` 拆成独立浮窗，重命名与双链自动跨窗同步；`⌘K` 集成新建今日笔记、重命名、隐藏已完成任务、中英文自动加空格、胶囊分段调字号、切外观与免重启切换 **简体中文 / English**；支持折叠列表、上下滚动渐隐与 macOS 15.2+ Apple Intelligence 写作工具。
+
+<p align="center">
+  <img src="assets/preview-find.png" alt="⌘F 页内悬浮液态玻璃查找栏" width="48%" />
+</p>
 
 <p align="center">
   <img src="assets/preview-command.png" alt="⌘K 原生 Liquid Glass 命令面板" width="46%" />
   &nbsp;&nbsp;
-  <img src="assets/preview-notes.png" alt="⌘P 笔记浏览列表与多窗拆分" width="46%" />
+  <img src="assets/preview-notes.png" alt="⌘P 笔记浏览列表与全文搜索" width="46%" />
 </p>
 
 ---
@@ -105,7 +111,7 @@
 | **界面语言** | 自动跟随系统切换 **简体中文 / English**，也可在 `⌘K` 或菜单栏右键随时切换 |
 
 ### 直接安装（推荐）
-1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.8.1-macOS-Universal.dmg` 并双击打开。
+1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.8.5-macOS-Universal.dmg` 并双击打开。
 2. 在弹出的安装窗口中，把左侧的 `ObsidianNotes.app` 拖进右侧的「应用程序（Applications）」文件夹。
 3. 首次打开若提示无法验证开发者，在终端运行一次 `xattr -cr /Applications/ObsidianNotes.app`。
 4. 启动后跟着 **3 步首次引导** 选好你的 Obsidian 文件夹、钉上常用笔记就能直接用（以后随时可在 `⌘K` 或菜单栏右键重新打开引导）。
@@ -140,7 +146,8 @@ cd ObsidianNotes
 | :--- | :--- |
 | `⌥ N`（可自定义） | 全局呼出（置顶）/ 隐藏窗口 |
 | `⌘ K` | 打开命令面板 |
-| `⌘ P` | 搜索并切换已固定的笔记 |
+| `⌘ P` | 搜索笔记（支持标题与正文全文检索） |
+| `⌘ F` | 打开页内悬浮液态玻璃查找与替换栏 |
 | `⌘ N` | 在默认目录一键新建今日日期笔记 |
 | `⌘ O` | 固定更多已有的 `.md` 笔记 |
 | `⇧ ⌘ P` | 切换当前窗口是否置顶 |
@@ -157,22 +164,20 @@ cd ObsidianNotes
 
 ---
 
-## 更新日志（v0.8.1）
+## 更新日志（v0.8.5）
 
 > 完整历史记录见 [CHANGELOG.md](./CHANGELOG.md)
 
 ### 新增功能
-- **Notion 风格 `/` 与 `⌘/` 行内斜杠命令菜单**：输入 `/` 或按 `⌘/` 呼出原生 Liquid Glass 菜单，支持转换格式、插入表格/图片/日期/分割线及当前行操作。
-- **全库 Obsidian 双链插入、锚点跳转与历史导航**：输入 `@`、`[[` 或按 `⌘L` 检索全库笔记并支持 `#标题` / `^内容行` 精准定位；支持划词建双链、`⌥+点击` 拆窗打开、`⌘[`/`⌘]` 后退前进，以及双链悬停管理与 `^blockId` 隐身无损存储。
-- **原地重命名笔记 + 全库双链自动同步**：点击编辑区顶部大标题或通过 `⌘K` 即可原地重命名当前 `.md` 文件，自动更新整个 Obsidian 仓库内的 `[[WikiLinks]]` 与相对链接并同步多窗口。
-- **全量原生 Liquid Glass 浮层升级**：编辑器内全部 6 大交互浮层及命令面板、笔记列表、日历、弹卡全面升级为原生 SwiftUI Liquid Glass 材质（macOS 26+ 原生 `.glassEffect`，macOS 14–15 高透毛玻璃）。
-- **日历点击任务精准滚动定位**：从顶部日历点击任意任务自动跳至源笔记、展开折叠标题并平滑滚动高亮该任务行。
+- **多状态圆形任务复选框**：原生支持 `[ ]` 未完成、`[/]` 进行中、`[!]` 重要、`[x]` 已完成、`[-]` 已取消 5 种 Obsidian 标准任务状态。
+- **定时任务日期/时间选择弹窗 & 到点主动提醒**：支持 `/` 菜单或点击行尾日历图标呼出原生 Liquid Glass 日期时间浮层；行尾日历图标按紧迫度变色，到点自动在屏幕右上角弹出提醒卡片。
+- **`⌘F` 页内液态玻璃查找替换栏 & `⌘P` 正文全文搜索**：页内支持实时计数、双色高亮与替换；`⌘P` 支持跨笔记正文关键词检索与上下文片段高亮。
+- **顶部日历逐行改动展开**：日历中可展开每篇笔记当天的逐行新增与修改条目，点击精准跳转原行。
+- **Notion 风格折叠列表 + 窗口四边缩放 & 底部 `Auto-size` 胶囊**：缩进列表支持折叠动画与本地状态记忆；无边框浮窗支持四边/四角缩放与底边外悬 `Auto-size` 一键自适应文档高度。
 
 ### Bug 修复与优化
-- 修复已完成任务行尾小绿点处光标消失/高度异常的问题，并支持 `Backspace` / `Delete` 一键整段删除完成日期。
-- 修复旧版行尾 `^blockId` 误插入到超链接内部的历史兼容问题，支持自动自愈。
-- 修复多窗口下笔记重命名与双链更新不同步的问题。
-- 优化首次引导页卡片视觉层次与快捷键提示排版。
+- 重构液态玻璃悬浮卡片纯外扩散双层投影，彻底避免内部灰暗污染玻璃通透感。
+- 优化编辑器滚动意图保护与 Markdown 智能粘贴识别，提升日常编辑稳定性。
 
 ---
 
@@ -192,11 +197,13 @@ cd ObsidianNotes
 - [x] 输入 `@` / `[[` 或 `⌘L` 快速插入全库双链与锚点跳转
 - [x] 输入 `/` 或 `⌘/` 呼出类似 Notion 的斜杠命令菜单
 - [x] 全量原生 Liquid Glass 液态玻璃视觉效果升级
+- [x] 添加类似 Notion 的可折叠列表与丝滑折叠动画
+- [x] 多状态圆形任务复选框、定时任务日期弹窗与到点提醒
+- [x] `⌘F` 页内液态玻璃查找栏与 `⌘P` 笔记正文全文检索
 
 ### 计划中
 - [ ] 重做一套更精致的 App 图标
 - [ ] 在设置里支持每天自动新建日期 Markdown
-- [ ] 添加类似 Notion 的小折叠块（Toggle）
 
 ### 以后再说
 - [ ] Mac 桌面小组件

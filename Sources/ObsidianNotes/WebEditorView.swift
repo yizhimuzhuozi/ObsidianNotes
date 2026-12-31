@@ -10,6 +10,25 @@ struct DoneDateTooltipState: Equatable {
     var anchorY: CGFloat = 0
 }
 
+struct DueDateTooltipState: Equatable {
+    var visible: Bool = false
+    var date: String = ""
+    var time: String = ""
+    /// "overdue" | "today" | "future"
+    var urgency: String = "future"
+    var anchorX: CGFloat = 0
+    var anchorY: CGFloat = 0
+}
+
+struct DueDatePickerState: Equatable {
+    var visible: Bool = false
+    var date: String = ""
+    var time: String = ""
+    var hasExisting: Bool = false
+    var anchor: EditorAnchorRect = EditorAnchorRect()
+    var sessionToken: Int = 0
+}
+
 struct EditorAnchorRect: Equatable {
     var left: CGFloat = 0
     var right: CGFloat = 0
@@ -97,6 +116,17 @@ struct SlashMenuItem: Equatable, Identifiable {
     let isDanger: Bool
 }
 
+struct EditorFindState: Equatable {
+    var totalMatches: Int = 0
+    /// 0-based 当前命中索引；无匹配时为 -1
+    var currentIndex: Int = -1
+
+    var displayText: String {
+        guard totalMatches > 0, currentIndex >= 0 else { return "0/0" }
+        return "\(currentIndex + 1)/\(totalMatches)"
+    }
+}
+
 struct SlashMenuState: Equatable {
     var visible: Bool = false
     /// "slash" | "shortcut"
@@ -118,11 +148,14 @@ final class WebEditorController: ObservableObject {
     @Published var wordCount: Int = 0
     @Published var charCount: Int = 0
     @Published var doneDateTooltip = DoneDateTooltipState()
+    @Published var dueDateTooltip = DueDateTooltipState()
+    @Published var dueDatePicker = DueDatePickerState()
     @Published var linkPopover = LinkPopoverState()
     @Published var selectionPill = SelectionPillState()
     @Published var commentPopover = CommentPopoverState()
     @Published var wikiMentionMenu = WikiMentionMenuState()
     @Published var slashMenu = SlashMenuState()
+    @Published var findState = EditorFindState()
 
     fileprivate weak var webView: WKWebView?
     var currentWebView: WKWebView? { webView }
@@ -134,6 +167,7 @@ final class WebEditorController: ObservableObject {
     private var pendingHideCompleted: Bool?
     private var lastHideCompleted: Bool = false
     private var pendingTaskJump: [String: Any]?
+    private var pendingLineJump: [String: Any]?
 
     /// 当前正在编辑笔记所在的基准目录（用于解析 Obsidian 相对路径图片）
     var baseDirectoryProvider: (() -> URL?)?
@@ -266,8 +300,57 @@ final class WebEditorController: ObservableObject {
 
     func scrollToTop() {
         pendingTaskJump = nil
+        pendingLineJump = nil
         guard isReady else { return }
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.scrollToTop", args: [])
+    }
+
+    /// 精确测量当前笔记文档的真实排版高度（不受 .ProseMirror min-height 虚撑影响），用于底部 Auto-size 自适应窗口高度
+    func measureIdealContentHeight(completion: @escaping @MainActor (CGFloat?) -> Void) {
+        guard isReady, let webView else {
+            completion(nil)
+            return
+        }
+        let js = """
+        (function() {
+          const viewport = document.getElementById('scroll-viewport');
+          const pm = document.querySelector('.ProseMirror');
+          if (!viewport || !pm) return null;
+          const scrollTop = viewport.scrollTop || 0;
+          const vpRect = viewport.getBoundingClientRect();
+          let maxBottom = 0;
+          const titleEl = document.querySelector('.note-page-title, #note-title, .note-header');
+          if (titleEl && titleEl.offsetParent !== null) {
+            const tr = titleEl.getBoundingClientRect();
+            maxBottom = Math.max(maxBottom, tr.bottom - vpRect.top + scrollTop);
+          }
+          const children = pm.children;
+          for (let i = children.length - 1; i >= 0; i--) {
+            const el = children[i];
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden') continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.height > 0) {
+              maxBottom = Math.max(maxBottom, rect.bottom - vpRect.top + scrollTop);
+              break;
+            }
+          }
+          if (maxBottom <= 0) {
+            const pmRect = pm.getBoundingClientRect();
+            maxBottom = Math.max(120, pmRect.top - vpRect.top + scrollTop + 40);
+          }
+          return Math.ceil(maxBottom + 96);
+        })();
+        """
+        webView.evaluateJavaScript(js) { result, _ in
+            Task { @MainActor in
+                if let num = result as? NSNumber {
+                    completion(CGFloat(num.doubleValue))
+                } else {
+                    completion(nil)
+                }
+            }
+        }
     }
 
     func jumpToTask(text: String, taskOrdinal: Int?, isCompleted: Bool, completedDate: String?) {
@@ -283,10 +366,29 @@ final class WebEditorController: ObservableObject {
         }
         if !isReady || webView == nil {
             pendingTaskJump = payload
+            pendingLineJump = nil
             return
         }
         pendingTaskJump = nil
+        pendingLineJump = nil
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.jumpToTask", args: [payload])
+    }
+
+    func jumpToLine(text: String, lineIndex: Int?) {
+        var payload: [String: Any] = [
+            "text": text
+        ]
+        if let lineIndex {
+            payload["lineIndex"] = lineIndex
+        }
+        if !isReady || webView == nil {
+            pendingLineJump = payload
+            pendingTaskJump = nil
+            return
+        }
+        pendingLineJump = nil
+        pendingTaskJump = nil
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.jumpToLine", args: [payload])
     }
 
     func copyMarkdownToPasteboard() {
@@ -323,11 +425,41 @@ final class WebEditorController: ObservableObject {
 
     func dismissAllNativeEditorPopovers() {
         if doneDateTooltip.visible { doneDateTooltip.visible = false }
+        if dueDateTooltip.visible { dueDateTooltip.visible = false }
+        if dueDatePicker.visible {
+            dueDatePicker.visible = false
+            closeDueDatePicker(restoreFocus: false)
+        }
         if linkPopover.visible { linkPopover.visible = false }
         if selectionPill.visible { selectionPill.visible = false }
         if commentPopover.visible { commentPopover.visible = false }
         if wikiMentionMenu.visible { wikiMentionMenu.visible = false }
         if slashMenu.visible { slashMenu.visible = false }
+    }
+
+    func applyDueDate(date: String, time: String = "") {
+        dueDatePicker.visible = false
+        dueDateTooltip.visible = false
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.applyDueDate", args: [date, time])
+    }
+
+    func createScheduledTask(date: String, time: String = "") {
+        dueDatePicker.visible = false
+        dueDateTooltip.visible = false
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.createScheduledTask", args: [date, time])
+    }
+
+    func closeDueDatePicker(restoreFocus: Bool = true) {
+        if dueDatePicker.visible { dueDatePicker.visible = false }
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.closeDueDatePicker", args: [restoreFocus])
+    }
+
+    func refreshDueUrgency() {
+        guard isReady else { return }
+        webView?.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.refreshDueUrgency()", completionHandler: nil)
     }
 
     // MARK: - 原生 Liquid Glass 浮层回调 JS
@@ -377,6 +509,60 @@ final class WebEditorController: ObservableObject {
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.performSlashMenuAction", args: [action, index])
     }
 
+    // MARK: - 页内查找与替换（⌘F）
+
+    func setFindQuery(_ query: String, autoScroll: Bool = true) {
+        guard isReady else {
+            if query.isEmpty {
+                findState = EditorFindState()
+            }
+            return
+        }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setFindQuery", args: [query, autoScroll])
+    }
+
+    func findNext() {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.findNext", args: [])
+    }
+
+    func findPrevious() {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.findPrevious", args: [])
+    }
+
+    func replaceCurrentMatch(with replacement: String) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.replaceCurrentMatch", args: [replacement])
+    }
+
+    func replaceAllMatches(with replacement: String) {
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.replaceAllMatches", args: [replacement])
+    }
+
+    func clearFind() {
+        findState = EditorFindState()
+        guard isReady else { return }
+        callJS(function: "window.ObsidianEditor && window.ObsidianEditor.clearFind", args: [])
+    }
+
+    func fetchSelectedTextForFind(completion: @escaping @MainActor (String?) -> Void) {
+        guard isReady, let webView else {
+            completion(nil)
+            return
+        }
+        webView.evaluateJavaScript("window.ObsidianEditor && window.ObsidianEditor.getSelectedTextForFind ? window.ObsidianEditor.getSelectedTextForFind() : ''") { result, _ in
+            Task { @MainActor in
+                if let text = result as? String, !text.isEmpty {
+                    completion(text)
+                } else {
+                    completion(nil)
+                }
+            }
+        }
+    }
+
     /// 调试截屏专用：在编辑器中执行一段 JS 以触发指定交互态
     func evaluateDebugJS(_ script: String, completion: (@MainActor (Any?) -> Void)? = nil) {
         guard isReady else {
@@ -416,6 +602,9 @@ final class WebEditorController: ObservableObject {
         if let jumpPayload = pendingTaskJump {
             pendingTaskJump = nil
             callJS(function: "window.ObsidianEditor && window.ObsidianEditor.jumpToTask", args: [jumpPayload])
+        } else if let linePayload = pendingLineJump {
+            pendingLineJump = nil
+            callJS(function: "window.ObsidianEditor && window.ObsidianEditor.jumpToLine", args: [linePayload])
         }
     }
 
@@ -778,6 +967,38 @@ struct WebEditorView: NSViewRepresentable {
                     } else if self.controller.doneDateTooltip.visible {
                         self.controller.doneDateTooltip.visible = false
                     }
+                case "dueDateTooltip":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible,
+                       let date = body["date"] as? String, !date.isEmpty,
+                       let x = body["x"] as? Double,
+                       let y = body["y"] as? Double {
+                        self.controller.dueDateTooltip = DueDateTooltipState(
+                            visible: true,
+                            date: date,
+                            time: body["time"] as? String ?? "",
+                            urgency: body["urgency"] as? String ?? "future",
+                            anchorX: CGFloat(x),
+                            anchorY: CGFloat(y)
+                        )
+                    } else if self.controller.dueDateTooltip.visible {
+                        self.controller.dueDateTooltip.visible = false
+                    }
+                case "dueDatePicker":
+                    let visible = body["visible"] as? Bool ?? false
+                    if visible {
+                        let nextToken = self.controller.dueDatePicker.sessionToken + 1
+                        self.controller.dueDatePicker = DueDatePickerState(
+                            visible: true,
+                            date: body["date"] as? String ?? "",
+                            time: body["time"] as? String ?? "",
+                            hasExisting: body["hasExisting"] as? Bool ?? false,
+                            anchor: EditorAnchorRect.from(dict: body["anchor"] as? [String: Any]),
+                            sessionToken: nextToken
+                        )
+                    } else if self.controller.dueDatePicker.visible {
+                        self.controller.dueDatePicker.visible = false
+                    }
                 case "linkPopover":
                     let visible = body["visible"] as? Bool ?? false
                     if visible {
@@ -882,6 +1103,13 @@ struct WebEditorView: NSViewRepresentable {
                         )
                     } else if self.controller.slashMenu.visible {
                         self.controller.slashMenu.visible = false
+                    }
+                case "findStateChanged":
+                    let total = body["total"] as? Int ?? 0
+                    let current = body["current"] as? Int ?? -1
+                    let next = EditorFindState(totalMatches: total, currentIndex: current)
+                    if self.controller.findState != next {
+                        self.controller.findState = next
                     }
                 default:
                     break

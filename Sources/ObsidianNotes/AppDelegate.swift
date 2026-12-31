@@ -67,6 +67,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         UpdateManager.shared.startBackgroundChecks()
 
+        // 启动定时任务后台巡检与屏幕右上角原生 Liquid Glass 主动提醒弹窗
+        TaskReminderManager.shared.onOpenTask = { [weak self] task in
+            guard let self, let primary = self.primaryWindowController else { return }
+            primary.showAndFocus()
+            primary.session.openFromCalendar(url: task.sourceURL, targetTask: task, targetLine: nil)
+        }
+        TaskReminderManager.shared.start()
+
         // 调试截屏模式：--snapshot <目录> [--preview-file <md路径>] [--snapshot-bg <壁纸路径>] [--appearance light|dark]
         if let idx = CommandLine.arguments.firstIndex(of: "--snapshot"),
            idx + 1 < CommandLine.arguments.count {
@@ -107,6 +115,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
         }
 
+        // 若带 --debug-due，拍摄定时任务行内日历图标、悬停提示、日期选择面板与主动提醒卡片截图
+        if CommandLine.arguments.contains("--debug-due") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                ctrl.session.editorController.evaluateDebugJS("""
+                (() => {
+                  const icons = Array.from(document.querySelectorAll('.obsidian-due-icon'));
+                  if (icons.length === 0) return null;
+                  const target = icons[1] || icons[0];
+                  const r = target.getBoundingClientRect();
+                  return {
+                    date: target.getAttribute('data-due-date') || '',
+                    time: target.getAttribute('data-due-time') || '',
+                    urgency: target.getAttribute('data-due-urgency') || 'today',
+                    left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height
+                  };
+                })()
+                """) { raw in
+                    if let dict = raw as? [String: Any] {
+                        let left = CGFloat((dict["left"] as? Double) ?? 180)
+                        let top = CGFloat((dict["top"] as? Double) ?? 150)
+                        let height = CGFloat((dict["height"] as? Double) ?? 20)
+                        ctrl.session.editorController.dueDateTooltip = DueDateTooltipState(
+                            visible: true,
+                            date: dict["date"] as? String ?? "",
+                            time: dict["time"] as? String ?? "",
+                            urgency: dict["urgency"] as? String ?? "today",
+                            anchorX: left + 12.5,
+                            anchorY: top + height * 0.5
+                        )
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("due_tooltip.png")) {
+                            ctrl.session.editorController.dueDateTooltip.visible = false
+                            if let dict = raw as? [String: Any] {
+                                ctrl.session.editorController.dueDatePicker = DueDatePickerState(
+                                    visible: true,
+                                    date: dict["date"] as? String ?? "",
+                                    time: dict["time"] as? String ?? "15:30",
+                                    hasExisting: true,
+                                    anchor: EditorAnchorRect.from(dict: dict),
+                                    sessionToken: 1
+                                )
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("due_picker.png")) {
+                                    ctrl.session.editorController.dueDatePicker.visible = false
+                                    if let panel = TaskReminderManager.shared.showDemoReminderForSnapshot() {
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                            if let view = panel.contentView {
+                                                let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+                                                if let rep {
+                                                    view.cacheDisplay(in: view.bounds, to: rep)
+                                                    if let png = rep.representation(using: .png, properties: [:]) {
+                                                        try? png.write(to: dir.appendingPathComponent("due_reminder.png"))
+                                                    }
+                                                }
+                                            }
+                                            TaskReminderManager.shared.dismissAll()
+                                            finish()
+                                        }
+                                    } else {
+                                        finish()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         // 若带 --debug-update，拍摄中文更新弹窗截图
         if CommandLine.arguments.contains("--debug-update") {
             UpdateManager.shared.loadDemoUpdateForPreview()
@@ -133,6 +213,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("onboarding_step3.png")) {
                                     finish()
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // 若带 --debug-find <关键词>，拍摄 ⌘F 查找栏单行态与展开替换态截图
+        if let fIdx = CommandLine.arguments.firstIndex(of: "--debug-find") {
+            let keyword = (fIdx + 1 < CommandLine.arguments.count && !CommandLine.arguments[fIdx + 1].hasPrefix("--"))
+                ? CommandLine.arguments[fIdx + 1]
+                : "68"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                ctrl.session.onDebugOverlay?("find:\(keyword)")
+                ctrl.session.editorController.setFindQuery(keyword, autoScroll: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                    ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("find_bar.png")) {
+                        ctrl.session.onDebugOverlay?("find_replace:\(keyword)")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            ctrl.captureDebugSnapshot(to: dir.appendingPathComponent("find_replace.png")) {
+                                finish()
                             }
                         }
                     }

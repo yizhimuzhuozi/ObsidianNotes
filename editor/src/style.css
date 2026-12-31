@@ -401,6 +401,35 @@ body::-webkit-scrollbar,
   hanging-punctuation: allow-end;
 }
 
+/* ⌘F 页内搜索双层高亮（贴合 Raycast Notes：淡暖黄全量高亮 + 实心亮橙黄当前命中） */
+.ProseMirror .search-match {
+  background: rgba(235, 193, 74, 0.42);
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 0.5px rgba(196, 142, 24, 0.22);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.ProseMirror .search-match-active {
+  background: #f59e0b;
+  color: #111113 !important;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.30), 0 1px 3px rgba(245, 158, 11, 0.30);
+}
+
+@media (prefers-color-scheme: dark) {
+  .ProseMirror .search-match {
+    background: rgba(245, 194, 66, 0.26);
+    box-shadow: inset 0 0 0 0.5px rgba(251, 191, 36, 0.24);
+  }
+
+  .ProseMirror .search-match-active {
+    background: #f59e0b;
+    color: #111113 !important;
+    box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.45), 0 1px 4px rgba(245, 158, 11, 0.35);
+  }
+}
+
 .ProseMirror > * {
   animation: contentReveal 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -487,12 +516,21 @@ body::-webkit-scrollbar,
   }
 }
 
-.foldable-heading-row.is-folded .heading-fold-btn svg {
+.foldable-heading-row.is-folded .heading-fold-btn svg,
+.foldable-heading-row.is-collapsing .heading-fold-btn svg {
   transform: rotate(-90deg);
 }
 
 .folded-block-hidden {
   display: none !important;
+}
+
+/* 折叠/展开过渡期间由 ProseMirror Decoration 合法下发：隐藏溢出并禁用额外 CSS 入场动画叠加 */
+.fold-animating {
+  overflow: hidden !important;
+  animation: none !important;
+  pointer-events: none !important;
+  will-change: height, opacity, transform;
 }
 
 .ProseMirror h1 {
@@ -637,13 +675,120 @@ body::-webkit-scrollbar,
   }
 }
 
-/* 一键隐藏已完成任务 */
-body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checked="true"] {
+/* 隐藏原始 ` 📅 YYYY-MM-DD [HH:mm]` 字符（底层 .md 无损保留，视觉由紧随其后的 .obsidian-due-icon 迷你日历图标呈现） */
+.obsidian-due-source {
+  display: inline;
+  margin: 0;
+  padding: 0;
+  color: transparent;
+  font-size: 0;
+  line-height: 0;
+  letter-spacing: 0;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* 定时任务行内迷你日历小图标（与文字视觉高度协调，位于行尾时左侧留 6px 间距，位于行首时零左偏移与上方文字严格对齐） */
+.obsidian-due-icon {
+  position: relative;
+  display: inline;
+  padding-left: calc(22px * var(--font-scale));
+  margin: 0;
+  white-space: nowrap;
+  overflow: visible;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.obsidian-due-icon.is-at-start {
+  padding-left: calc(20px * var(--font-scale));
+}
+
+.obsidian-due-icon::before {
+  content: "";
+  position: absolute;
+  left: calc(6px * var(--font-scale) - 3px);
+  top: 50%;
+  width: calc(15.5px * var(--font-scale));
+  height: calc(15.5px * var(--font-scale));
+  padding: 3px;
+  box-sizing: content-box;
+  transform: translateY(-50%);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: calc(15.5px * var(--font-scale)) calc(15.5px * var(--font-scale));
+  opacity: 0.92;
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 150ms ease, filter 160ms ease;
+}
+
+.obsidian-due-icon.is-at-start::before {
+  left: -3px;
+}
+
+/* 未来日期：清爽蓝日历小图标（紧致 viewBox 与正文视觉等高） */
+.obsidian-due-icon.is-future::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect x='1.4' y='2.4' width='13.2' height='12.2' rx='3' fill='%232A58EF' fill-opacity='0.11' stroke='%232A58EF' stroke-width='1.45'/%3E%3Cpath d='M4.8 1.1V3.5M11.2 1.1V3.5M1.7 6.2H14.3' stroke='%232A58EF' stroke-width='1.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='10.4' r='1.45' fill='%232A58EF'/%3E%3C/svg%3E");
+}
+
+/* 今天到期：琥珀橙日历小图标 */
+.obsidian-due-icon.is-today::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect x='1.4' y='2.4' width='13.2' height='12.2' rx='3' fill='%23E67E22' fill-opacity='0.14' stroke='%23E67E22' stroke-width='1.45'/%3E%3Cpath d='M4.8 1.1V3.5M11.2 1.1V3.5M1.7 6.2H14.3' stroke='%23E67E22' stroke-width='1.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='10.4' r='1.55' fill='%23E67E22'/%3E%3C/svg%3E");
+}
+
+/* 已逾期：警示红日历小图标 */
+.obsidian-due-icon.is-overdue::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect x='1.4' y='2.4' width='13.2' height='12.2' rx='3' fill='%23E53935' fill-opacity='0.14' stroke='%23E53935' stroke-width='1.45'/%3E%3Cpath d='M4.8 1.1V3.5M11.2 1.1V3.5M1.7 6.2H14.3' stroke='%23E53935' stroke-width='1.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='10.4' r='1.55' fill='%23E53935'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: dark) {
+  .obsidian-due-icon.is-future::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect x='1.4' y='2.4' width='13.2' height='12.2' rx='3' fill='%235C8BFF' fill-opacity='0.18' stroke='%235C8BFF' stroke-width='1.45'/%3E%3Cpath d='M4.8 1.1V3.5M11.2 1.1V3.5M1.7 6.2H14.3' stroke='%235C8BFF' stroke-width='1.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='10.4' r='1.45' fill='%235C8BFF'/%3E%3C/svg%3E");
+  }
+  .obsidian-due-icon.is-today::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect x='1.4' y='2.4' width='13.2' height='12.2' rx='3' fill='%23FFA23A' fill-opacity='0.20' stroke='%23FFA23A' stroke-width='1.45'/%3E%3Cpath d='M4.8 1.1V3.5M11.2 1.1V3.5M1.7 6.2H14.3' stroke='%23FFA23A' stroke-width='1.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='10.4' r='1.55' fill='%23FFA23A'/%3E%3C/svg%3E");
+  }
+  .obsidian-due-icon.is-overdue::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect x='1.4' y='2.4' width='13.2' height='12.2' rx='3' fill='%23FF5F56' fill-opacity='0.20' stroke='%23FF5F56' stroke-width='1.45'/%3E%3Cpath d='M4.8 1.1V3.5M11.2 1.1V3.5M1.7 6.2H14.3' stroke='%23FF5F56' stroke-width='1.4' stroke-linecap='round'/%3E%3Ccircle cx='8' cy='10.4' r='1.55' fill='%23FF5F56'/%3E%3C/svg%3E");
+  }
+}
+
+.obsidian-due-icon:hover {
+  z-index: 50;
+}
+
+.obsidian-due-icon:hover::before {
+  opacity: 1;
+  transform: translateY(-50%) scale(1.18);
+}
+
+.obsidian-due-icon.is-future:hover::before {
+  filter: drop-shadow(0 0 4px rgba(42, 88, 239, 0.35));
+}
+
+.obsidian-due-icon.is-today:hover::before {
+  filter: drop-shadow(0 0 4px rgba(230, 126, 34, 0.42));
+}
+
+.obsidian-due-icon.is-overdue:hover::before {
+  filter: drop-shadow(0 0 4px rgba(229, 57, 53, 0.42));
+}
+
+/* 已完成/已取消任务中的定时日历图标柔和淡化 */
+.ProseMirror ul[data-type="taskList"] > li[data-checked="true"] .obsidian-due-icon::before,
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] .obsidian-due-icon::before {
+  opacity: 0.44;
+  filter: grayscale(0.65);
+}
+
+/* 一键隐藏已完成任务（含已取消 - [-]） */
+body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checked="true"],
+body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] {
   display: none !important;
 }
 
 /* ================================
-   任务列表复选框（加大项间距以清晰区分每一条独立任务）
+   任务列表圆形多状态复选框（待办 / 进行中 / 紧急重要 / 已完成 / 已取消）
    ================================ */
 .ProseMirror ul[data-type="taskList"] {
   list-style: none;
@@ -653,7 +798,7 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
 
 .ProseMirror ul[data-type="taskList"] ul[data-type="taskList"] {
   margin: 8px 0 2px 0;
-  padding-left: calc(22px * var(--font-scale));
+  padding-left: 0;
 }
 
 .ProseMirror ul[data-type="taskList"] > li {
@@ -667,7 +812,7 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
 
 .ProseMirror ul[data-type="taskList"] > li > label {
   flex: 0 0 auto;
-  margin-top: calc(4px * var(--font-scale));
+  margin-top: calc(3.6px * var(--font-scale));
   user-select: none;
   -webkit-user-select: none;
   display: inline-flex;
@@ -676,53 +821,105 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   cursor: pointer;
 }
 
-.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"] {
+@keyframes taskStatusPop {
+  0% {
+    transform: scale(0.82);
+  }
+  55% {
+    transform: scale(1.13);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn {
+  --task-bg: rgba(35, 36, 37, 0.08);
   appearance: none;
   -webkit-appearance: none;
-  width: calc(16px * var(--font-scale));
-  height: calc(16px * var(--font-scale));
+  width: calc(17px * var(--font-scale));
+  height: calc(17px * var(--font-scale));
   margin: 0;
   padding: 0;
-  border-radius: calc(5.5px * var(--font-scale));
-  border: 1.5px solid var(--accent);
+  border: none;
+  border-radius: 50%;
   background: transparent;
+  color: #2c2d30;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  transition: border-color 180ms ease, transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1), background-color 150ms ease;
+  outline: none;
+  transition: transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1), color 160ms ease, filter 160ms ease;
 }
 
-.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:hover {
-  background: rgba(15, 109, 240, 0.09);
-  transform: scale(1.06);
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn svg {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
-.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:active {
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn:hover {
+  transform: scale(1.09);
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn:active {
   transform: scale(0.86);
 }
 
-.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]::after {
-  content: "";
-  display: block;
-  width: calc(9px * var(--font-scale));
-  height: calc(9px * var(--font-scale));
-  border-radius: calc(2.8px * var(--font-scale));
-  background-color: var(--accent-checked-fill);
-  transform: scale(0);
-  opacity: 0;
-  transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1), opacity 160ms ease;
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn.is-popping {
+  animation: taskStatusPop 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
-.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:checked {
-  border-color: var(--accent-checked-ring);
-  background: transparent;
+/* 5 种状态精准配色（浅色模式） */
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="todo"] {
+  color: #2c2d30;
+  --task-bg: rgba(35, 36, 37, 0.08);
 }
 
-.ProseMirror ul[data-type="taskList"] > li > label input[type="checkbox"]:checked::after {
-  transform: scale(1);
-  opacity: 1;
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="in_progress"] {
+  color: #2A58EF;
+  --task-bg: rgba(42, 88, 239, 0.11);
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="urgent"] {
+  color: #E53935;
+  --task-bg: rgba(229, 57, 53, 0.11);
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="done"] {
+  color: #269E2E;
+  --task-bg: rgba(38, 158, 46, 0.13);
+}
+
+.ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="cancelled"] {
+  color: #8E8E93;
+  --task-bg: rgba(142, 142, 147, 0.12);
+}
+
+/* 5 种状态精准配色（深色模式） */
+@media (prefers-color-scheme: dark) {
+  .ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="todo"] {
+    color: rgba(235, 235, 240, 0.72);
+    --task-bg: rgba(255, 255, 255, 0.08);
+  }
+  .ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="in_progress"] {
+    color: #5C8BFF;
+    --task-bg: rgba(92, 139, 255, 0.17);
+  }
+  .ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="urgent"] {
+    color: #FF5F56;
+    --task-bg: rgba(255, 95, 86, 0.17);
+  }
+  .ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="done"] {
+    color: #34C759;
+    --task-bg: rgba(52, 199, 89, 0.17);
+  }
+  .ProseMirror ul[data-type="taskList"] > li > label .task-status-btn[data-status="cancelled"] {
+    color: #7D7D85;
+    --task-bg: rgba(142, 142, 147, 0.16);
+  }
 }
 
 .ProseMirror ul[data-type="taskList"] > li > div {
@@ -757,15 +954,42 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   opacity: 0.42;
 }
 
-/* 嵌套普通无序子列表 */
+/* 已取消任务整体变灰 + 柔和删除线 */
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] > div > p {
+  color: var(--text-checked);
+  text-decoration: line-through;
+  text-decoration-color: rgba(128, 128, 136, 0.45);
+  text-decoration-thickness: 1.2px;
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] > div > p a {
+  opacity: 0.52;
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] ul:not([data-type="taskList"]) > li,
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] ul:not([data-type="taskList"]) > li > p {
+  color: var(--text-checked);
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] ul:not([data-type="taskList"]) > li a {
+  opacity: 0.52;
+}
+
+.ProseMirror ul[data-type="taskList"] > li[data-status="cancelled"] ul:not([data-type="taskList"]) > li::before {
+  opacity: 0.38;
+}
+
+/* 嵌套普通无序子列表（使用 flow-root 隔绝首尾 li 的外边距塌陷，保证折叠切换 overflow: hidden 时高度 0px 零跳动） */
 .ProseMirror ul:not([data-type="taskList"]) {
+  display: flow-root;
   list-style: none;
   padding-left: 4px;
-  margin: 6px 0 3px 0;
+  margin: 4px 0 2px 0;
 }
 
 .ProseMirror ul:not([data-type="taskList"]) ul:not([data-type="taskList"]) {
-  padding-left: 18px;
+  padding-left: 0;
+  margin: 2px 0 0 0;
 }
 
 .ProseMirror ul:not([data-type="taskList"]) > li {
@@ -773,6 +997,18 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   padding-left: 18px;
   margin: 5px 0;
   color: var(--text-primary);
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li:first-child {
+  margin-top: 2px;
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li:last-child {
+  margin-bottom: 2px;
+}
+
+.ProseMirror ul[data-type="taskList"] {
+  display: flow-root;
 }
 
 .ProseMirror ul:not([data-type="taskList"]) > li::before {
@@ -802,6 +1038,89 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
 
 .ProseMirror li > p {
   margin: 0 0 2px 0;
+}
+
+/* ================================
+   Notion 风格折叠列表：默认小圆点，悬停切为折叠三角 ▾，折叠态常驻 ▸
+   ================================ */
+.ProseMirror li.has-foldable-children {
+  position: relative;
+}
+
+.ProseMirror li.has-foldable-children > .list-fold-btn {
+  position: absolute;
+  left: -5px;
+  top: 0.14em;
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(20, 20, 23, 0.72);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  z-index: 2;
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li.has-foldable-children::before {
+  transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ProseMirror ul:not([data-type="taskList"]) > li.has-foldable-children:hover::before,
+.ProseMirror ul:not([data-type="taskList"]) > li.has-foldable-children.is-folded::before,
+.ProseMirror ul:not([data-type="taskList"]) > li.has-foldable-children.is-collapsing::before {
+  opacity: 0;
+}
+
+.ProseMirror li.has-foldable-children:hover > .list-fold-btn,
+.ProseMirror li.has-foldable-children.is-folded > .list-fold-btn,
+.ProseMirror li.has-foldable-children.is-collapsing > .list-fold-btn {
+  opacity: 1;
+}
+
+.ProseMirror li.has-foldable-children > .list-fold-btn:hover {
+  background: rgba(0, 0, 0, 0.075);
+  color: rgba(20, 20, 23, 0.90);
+}
+
+.ProseMirror li.has-foldable-children > .list-fold-btn:active {
+  transform: scale(0.92);
+}
+
+@media (prefers-color-scheme: dark) {
+  .ProseMirror li.has-foldable-children > .list-fold-btn {
+    color: rgba(245, 245, 247, 0.72);
+  }
+  .ProseMirror li.has-foldable-children > .list-fold-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: rgba(245, 245, 247, 0.92);
+  }
+}
+
+.ProseMirror li.has-foldable-children > .list-fold-btn svg {
+  transform-origin: center center;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ProseMirror li.has-foldable-children.is-folded > .list-fold-btn svg,
+.ProseMirror li.has-foldable-children.is-collapsing > .list-fold-btn svg {
+  transform: rotate(-90deg);
+}
+
+.ProseMirror li.is-folded > :not(.list-fold-btn):not(p:first-of-type) {
+  display: none !important;
+}
+
+.ProseMirror li.is-collapsing > :not(.list-fold-btn):not(p:first-of-type),
+.ProseMirror li.is-expanding > :not(.list-fold-btn):not(p:first-of-type) {
+  overflow: hidden !important;
+  pointer-events: none !important;
+  will-change: height, opacity, transform;
 }
 
 /* ================================
@@ -1191,11 +1510,13 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-checke
   }
 }
 
-/* 已完成任务中的提及同步柔和变灰 */
-ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-title {
+/* 已完成与已取消任务中的提及同步柔和变灰 */
+ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-title,
+ul[data-type="taskList"] > li[data-status="cancelled"] .notion-mention-title {
   color: var(--text-checked);
 }
-ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon {
+ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon,
+ul[data-type="taskList"] > li[data-status="cancelled"] .notion-mention-icon {
   opacity: 0.52;
 }
 
@@ -1585,8 +1906,9 @@ ul[data-type="taskList"] > li[data-checked="true"] .notion-mention-icon {
   }
 }
 
-/* 已完成任务中的双链同步柔和变灰 */
-ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-link {
+/* 已完成与已取消任务中的双链同步柔和变灰 */
+ul[data-type="taskList"] > li[data-checked="true"] .obsidian-wiki-link,
+ul[data-type="taskList"] > li[data-status="cancelled"] .obsidian-wiki-link {
   color: var(--text-checked);
   background: rgba(128, 128, 136, 0.10);
 }

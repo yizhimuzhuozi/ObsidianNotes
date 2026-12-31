@@ -13,6 +13,12 @@ final class LocalState<Value>: ObservableObject {
     }
 }
 
+@MainActor
+final class ResizeTrackingState: ObservableObject {
+    var isLiveResizing: Bool = false
+    var latestSize: CGSize = CGSize(width: 440, height: 640)
+}
+
 private enum ActiveOverlay: Equatable {
     case none
     case calendar
@@ -26,7 +32,7 @@ private enum ActiveOverlay: Equatable {
 
 @MainActor
 private final class NoteViewUIState: ObservableObject {
-    @Published var showFormatBar = true
+    @Published var showFormatBar = false
     @Published var showCharCount = false
     @Published var isStatsHovered = false
     @Published var isTitleHovered = false
@@ -38,6 +44,12 @@ private final class NoteViewUIState: ObservableObject {
     @Published var renameErrorMessage: String? = nil
     @Published var isDropTargeted = false
     @Published var isWindowHovered = false
+    @Published var isFindBarVisible = false
+    @Published var isReplaceExpanded = false
+    @Published var findQuery = ""
+    @Published var replaceText = ""
+    @Published var findFocusToken = 0
+    @Published var replaceFocusToken = 0
 
     func toggle(_ overlay: ActiveOverlay) {
         withAnimation(.spring(response: 0.20, dampingFraction: 0.88)) {
@@ -425,6 +437,48 @@ extension Color {
     }
 }
 
+/// ⌘F 悬浮搜索栏专用柔雾毛玻璃表面（窗口内真实背景虚化 + 柔和半透明遮罩，既隐约透出下方文字又保证输入绝对清晰）
+private struct FindBarGlassSurface: ViewModifier {
+    var cornerRadius: CGFloat = 20
+
+    private static var fillColor: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(calibratedRed: 0.17, green: 0.175, blue: 0.19, alpha: 0.80)
+            } else {
+                return NSColor(calibratedRed: 0.965, green: 0.97, blue: 0.98, alpha: 0.82)
+            }
+        })
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(
+                ZStack {
+                    VisualEffectBackground(material: .popover, blendingMode: .withinWindow, cornerRadius: cornerRadius)
+                    shape.fill(Self.fillColor)
+                }
+                .clipShape(shape)
+                .overlay(
+                    shape
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [Color.raycastGlassTopHighlight, Color.raycastGlassBottomHighlight],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.95
+                        )
+                        .padding(0.5)
+                )
+                .overlay(shape.strokeBorder(Color.raycastCapsuleBorder, lineWidth: 0.7))
+                .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 4)
+                .shadow(color: Color.black.opacity(0.05), radius: 2.5, x: 0, y: 1)
+            )
+    }
+}
+
 /// Raycast Notes 同款液态玻璃胶囊修饰器（macOS 26+ 原生 Liquid Glass；macOS 14–15 窗口内实时毛玻璃降级）
 private struct RaycastLiquidGlassCapsule: ViewModifier {
     var interactive: Bool = false
@@ -736,6 +790,7 @@ struct NoteView: View {
     @StateObject private var ui = NoteViewUIState()
     @StateObject private var onboardingState = OnboardingState()
     @StateObject private var containerSize = LocalState(CGSize(width: 440, height: 640))
+    @StateObject private var resizeTracker = ResizeTrackingState()
 
     init(session: NoteWindowSession) {
         self.session = session
@@ -785,15 +840,52 @@ struct NoteView: View {
                 mainContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // 悬浮顶栏（位于内容之上，不硬切滚动文字）
+                // 悬浮顶栏与 ⌘F 液态玻璃查找栏（位于内容之上，滚动文字自然透过毛玻璃）
                 VStack(spacing: 0) {
                     topBar
                     if syncManager.saveFailed && session.currentNote != nil {
                         saveErrorBanner
                     }
+                    if ui.isFindBarVisible && session.currentNote != nil {
+                        EditorFindBarView(
+                            query: $ui.findQuery,
+                            replaceText: $ui.replaceText,
+                            isReplaceExpanded: $ui.isReplaceExpanded,
+                            findFocusToken: ui.findFocusToken,
+                            replaceFocusToken: ui.replaceFocusToken,
+                            findState: editorController.findState,
+                            onQueryChanged: { newValue in
+                                editorController.setFindQuery(newValue, autoScroll: true)
+                            },
+                            onFindPrevious: {
+                                editorController.findPrevious()
+                            },
+                            onFindNext: {
+                                editorController.findNext()
+                            },
+                            onReplaceCurrent: {
+                                editorController.replaceCurrentMatch(with: ui.replaceText)
+                            },
+                            onReplaceAll: {
+                                editorController.replaceAllMatches(with: ui.replaceText)
+                            },
+                            onFocusFind: {
+                                ui.findFocusToken &+= 1
+                            },
+                            onFocusReplace: {
+                                ui.replaceFocusToken &+= 1
+                            },
+                            onClose: {
+                                closeFindBar()
+                            }
+                        )
+                        .padding(.top, 2)
+                        .padding(.horizontal, 14)
+                        .transition(.opacity.combined(with: .offset(y: -8)))
+                    }
                     Spacer(minLength: 0)
                 }
-                .zIndex(20)
+                .zIndex(22)
 
                 if session.currentNote != nil {
                     bottomFloatingToolbar
@@ -804,7 +896,7 @@ struct NoteView: View {
                     if ui.activeOverlay == .none {
                         ZStack(alignment: .topLeading) {
                             Color.clear
-                                .frame(width: containerSize.value.width, height: containerSize.value.height)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .allowsHitTesting(false)
 
                             DoneDateGlassTooltipLayer(
@@ -812,6 +904,12 @@ struct NoteView: View {
                                 containerSize: containerSize.value
                             )
                             .zIndex(1)
+
+                            DueDateGlassTooltipLayer(
+                                tooltip: editorController.dueDateTooltip,
+                                containerSize: containerSize.value
+                            )
+                            .zIndex(1.5)
 
                             SelectionActionGlassPillLayer(
                                 pill: editorController.selectionPill,
@@ -881,6 +979,21 @@ struct NoteView: View {
                                 }
                             )
                             .zIndex(6)
+
+                            DueDateGlassPickerLayer(
+                                state: editorController.dueDatePicker,
+                                containerSize: containerSize.value,
+                                onApply: { dateStr, timeStr in
+                                    editorController.applyDueDate(date: dateStr, time: timeStr)
+                                },
+                                onClear: {
+                                    editorController.applyDueDate(date: "", time: "")
+                                },
+                                onDismiss: {
+                                    editorController.closeDueDatePicker(restoreFocus: true)
+                                }
+                            )
+                            .zIndex(7)
                         }
                         .zIndex(28)
                     }
@@ -969,21 +1082,34 @@ struct NoteView: View {
         .animation(.easeInOut(duration: 0.22), value: store.hasCompletedOnboarding)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: ui.showLinkPrompt)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: ui.showRenamePrompt)
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: ui.isFindBarVisible)
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: ui.isReplaceExpanded)
         .background(
             GeometryReader { geo in
                 Color.clear
                     .onAppear {
                         if geo.size.width > 10 && geo.size.height > 10 {
+                            resizeTracker.latestSize = geo.size
                             containerSize.value = geo.size
                         }
                     }
                     .onChange(of: geo.size) { _, newSize in
                         if newSize.width > 10 && newSize.height > 10 {
-                            containerSize.value = newSize
+                            resizeTracker.latestSize = newSize
+                            if !resizeTracker.isLiveResizing {
+                                containerSize.value = newSize
+                            }
                         }
                     }
             }
         )
+        .onReceive(NotificationCenter.default.publisher(for: .obsidianNoteWindowLiveResizeChanged)) { note in
+            let resizing = (note.userInfo?["isResizing"] as? Bool) ?? false
+            resizeTracker.isLiveResizing = resizing
+            if !resizing && containerSize.value != resizeTracker.latestSize {
+                containerSize.value = resizeTracker.latestSize
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -1021,8 +1147,10 @@ struct NoteView: View {
             } else if ui.showRenamePrompt {
                 ui.renameErrorMessage = nil
                 ui.showRenamePrompt = false
-            } else {
+            } else if ui.activeOverlay != .none {
                 ui.dismissOverlay()
+            } else if ui.isFindBarVisible {
+                closeFindBar()
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $ui.isDropTargeted) { providers in
@@ -1051,6 +1179,44 @@ struct NoteView: View {
         .onChange(of: store.language) { _, _ in
             editorController.setLocale(L10n.languageCode)
         }
+        .onChange(of: session.currentNote?.id) { _, newId in
+            if newId == nil && ui.isFindBarVisible {
+                closeFindBar(restoreEditorFocus: false)
+            }
+        }
+    }
+
+    private func openFindBar() {
+        guard session.currentNote != nil else { return }
+        ui.dismissOverlay()
+        let wasVisible = ui.isFindBarVisible
+        if !wasVisible {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
+                ui.isFindBarVisible = true
+            }
+        }
+        editorController.fetchSelectedTextForFind { selected in
+            if let selected, !selected.isEmpty {
+                ui.findQuery = selected
+                editorController.setFindQuery(selected, autoScroll: true)
+            } else if !ui.findQuery.isEmpty {
+                editorController.setFindQuery(ui.findQuery, autoScroll: !wasVisible)
+            }
+            ui.findFocusToken &+= 1
+        }
+    }
+
+    private func closeFindBar(restoreEditorFocus: Bool = true) {
+        withAnimation(.easeOut(duration: 0.16)) {
+            ui.isFindBarVisible = false
+            ui.isReplaceExpanded = false
+        }
+        editorController.clearFind()
+        if restoreEditorFocus {
+            DispatchQueue.main.async {
+                editorController.focus()
+            }
+        }
     }
 
     /// 绑定全部窗口级真实快捷键与调试回调
@@ -1071,6 +1237,10 @@ struct NoteView: View {
             // 引导页展示期间屏蔽编辑/面板快捷键，避免在后台误创建文件或切换隐藏浮层
             guard storeRef.hasCompletedOnboarding else { return false }
             switch shortcut {
+            case .find:
+                guard sessionRef.currentNote != nil else { return false }
+                openFindBar()
+                return true
             case .toggleCommandPalette:
                 uiRef.toggle(.commands)
                 return true
@@ -1163,6 +1333,10 @@ struct NoteView: View {
                     uiRef.dismissOverlay()
                     return true
                 }
+                if uiRef.isFindBarVisible {
+                    closeFindBar()
+                    return true
+                }
                 return false
             }
         }
@@ -1186,7 +1360,25 @@ struct NoteView: View {
             case "commands": uiRef.activeOverlay = .commands
             case "notes": uiRef.activeOverlay = .notes
             case "update": uiRef.activeOverlay = .update
-            default: uiRef.activeOverlay = .none
+            case let cmd where cmd == "find" || cmd.hasPrefix("find:"):
+                uiRef.activeOverlay = .none
+                if cmd.hasPrefix("find:") {
+                    uiRef.findQuery = String(cmd.dropFirst(5))
+                }
+                uiRef.isFindBarVisible = true
+                uiRef.isReplaceExpanded = false
+            case let cmd where cmd == "find_replace" || cmd.hasPrefix("find_replace:"):
+                uiRef.activeOverlay = .none
+                if cmd.hasPrefix("find_replace:") {
+                    uiRef.findQuery = String(cmd.dropFirst(13))
+                }
+                uiRef.isFindBarVisible = true
+                uiRef.isReplaceExpanded = true
+            default:
+                uiRef.activeOverlay = .none
+                if uiRef.isFindBarVisible {
+                    closeFindBar(restoreEditorFocus: false)
+                }
             }
         }
     }
@@ -1222,6 +1414,8 @@ struct NoteView: View {
                     ui.dismissOverlay()
                 } onOpenNotesList: {
                     ui.toggle(.notes)
+                } onOpenFind: {
+                    openFindBar()
                 } onRenameNote: {
                     ui.dismissOverlay()
                     if let current = session.currentNote {
@@ -2201,14 +2395,53 @@ private struct RaycastFormatMenuRow: View {
 
 // MARK: - 右上角「⌘ 命令面板」（支持自动聚焦 + ↑↓ 方向键 + ↩ 回车执行 + Esc 关闭）
 
+private enum CommandActionGroup: Int {
+    case notes = 0
+    case currentNote = 1
+    case editView = 2
+    case preferences = 3
+    case danger = 4
+
+    var sectionTitle: String? {
+        switch self {
+        case .notes: return L10n.t("笔记", "Notes")
+        case .currentNote: return L10n.t("当前笔记", "Current Note")
+        case .editView: return L10n.t("编辑与视图", "Edit & View")
+        case .preferences: return L10n.t("偏好与应用", "Preferences & App")
+        case .danger: return nil
+        }
+    }
+}
+
 private struct CommandActionItem: Identifiable {
     let id: String
     let icon: String
     let title: String
     let keywords: String
     let keys: [String]
-    let group: Int
+    let group: CommandActionGroup
+    let isDanger: Bool
     let action: () -> Void
+
+    init(
+        id: String,
+        icon: String,
+        title: String,
+        keywords: String,
+        keys: [String],
+        group: CommandActionGroup,
+        isDanger: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.id = id
+        self.icon = icon
+        self.title = title
+        self.keywords = keywords
+        self.keys = keys
+        self.group = group
+        self.isDanger = isDanger
+        self.action = action
+    }
 }
 
 private struct CommandPalettePanel: View {
@@ -2217,6 +2450,7 @@ private struct CommandPalettePanel: View {
     @ObservedObject private var updater = UpdateManager.shared
     let onDismiss: () -> Void
     let onOpenNotesList: () -> Void
+    let onOpenFind: () -> Void
     let onRenameNote: () -> Void
     let onCheckUpdates: () -> Void
 
@@ -2227,13 +2461,14 @@ private struct CommandPalettePanel: View {
 
     private var allActions: [CommandActionItem] {
         var list: [CommandActionItem] = [
+            // 1. 笔记
             CommandActionItem(
                 id: "new-note",
                 icon: "plus",
                 title: L10n.t("新建今日日期笔记（\(store.newNoteDirectoryName)）", "New Daily Note"),
                 keywords: "new create daily today 新建 日期 创建",
                 keys: ["⌘", "N"],
-                group: 0
+                group: .notes
             ) {
                 onDismiss()
                 if let created = store.createTodayDatedNote() {
@@ -2242,12 +2477,22 @@ private struct CommandPalettePanel: View {
                 }
             },
             CommandActionItem(
+                id: "browse-notes",
+                icon: "square.on.square",
+                title: L10n.t("浏览与搜索笔记", "Browse & Search Notes"),
+                keywords: "browse switch list search 列表 切换 浏览 搜索",
+                keys: ["⌘", "P"],
+                group: .notes
+            ) {
+                onOpenNotesList()
+            },
+            CommandActionItem(
                 id: "pin-file",
                 icon: "doc.badge.plus",
                 title: L10n.t("固定已有 Obsidian 笔记 (.md)", "Pin Obsidian Note (.md)"),
                 keywords: "add pin open 选择 固定 添加",
                 keys: ["⌘", "O"],
-                group: 0
+                group: .notes
             ) {
                 onDismiss()
                 store.pickMarkdownFiles { added in
@@ -2255,30 +2500,10 @@ private struct CommandPalettePanel: View {
                         session.selectNote(first)
                     }
                 }
-            },
-            CommandActionItem(
-                id: "toggle-pin-window",
-                icon: session.isAlwaysOnTop ? "pin.slash" : "pin",
-                title: session.isAlwaysOnTop ? L10n.t("取消置顶笔记", "Unfloat Window") : L10n.t("置顶笔记窗口", "Float Window on Top"),
-                keywords: "pin top float 置顶 浮窗",
-                keys: ["⇧", "⌘", "P"],
-                group: 0
-            ) {
-                session.isAlwaysOnTop.toggle()
-                onDismiss()
-            },
-            CommandActionItem(
-                id: "browse-notes",
-                icon: "square.on.square",
-                title: L10n.t("浏览笔记", "Browse Notes"),
-                keywords: "browse switch list 列表 切换 浏览",
-                keys: ["⌘", "P"],
-                group: 0
-            ) {
-                onOpenNotesList()
             }
         ]
 
+        // 2. 当前笔记
         if let current = session.currentNote {
             list.append(contentsOf: [
                 CommandActionItem(
@@ -2287,7 +2512,7 @@ private struct CommandPalettePanel: View {
                     title: L10n.t("重命名当前笔记（同步更新 Obsidian）", "Rename Current Note (Sync Obsidian)"),
                     keywords: "rename title filename 重命名 改名 标题 文件名",
                     keys: [],
-                    group: 1
+                    group: .currentNote
                 ) {
                     onRenameNote()
                 },
@@ -2297,7 +2522,7 @@ private struct CommandPalettePanel: View {
                     title: L10n.t("在独立新窗口打开此笔记", "Open in New Window"),
                     keywords: "window split 独立 多窗口 拆分",
                     keys: ["⇧", "⌘", "N"],
-                    group: 1
+                    group: .currentNote
                 ) {
                     session.onOpenInNewWindow?(current, nil)
                     onDismiss()
@@ -2308,7 +2533,7 @@ private struct CommandPalettePanel: View {
                     title: L10n.t("在 Obsidian 中打开", "Open in Obsidian"),
                     keywords: "obsidian 打开 跳转",
                     keys: ["⇧", "⌘", "O"],
-                    group: 1
+                    group: .currentNote
                 ) {
                     session.openInObsidian()
                     onDismiss()
@@ -2319,10 +2544,62 @@ private struct CommandPalettePanel: View {
                     title: L10n.t("在访达中显示原文件", "Reveal in Finder"),
                     keywords: "finder folder 目录 文件",
                     keys: ["⌥", "⌘", "R"],
-                    group: 1
+                    group: .currentNote
                 ) {
                     session.revealInFinder()
                     onDismiss()
+                },
+                CommandActionItem(
+                    id: "copy-markdown",
+                    icon: "doc.on.clipboard",
+                    title: L10n.t("将笔记复制为 Markdown", "Copy Note as Markdown"),
+                    keywords: "copy markdown 复制",
+                    keys: ["⇧", "⌘", "C"],
+                    group: .currentNote
+                ) {
+                    session.editorController.copyMarkdownToPasteboard()
+                    onDismiss()
+                },
+                CommandActionItem(
+                    id: "copy-path",
+                    icon: "link",
+                    title: L10n.t("复制笔记文件路径", "Copy File Path"),
+                    keywords: "path link 路径 链接",
+                    keys: ["⇧", "⌘", "D"],
+                    group: .currentNote
+                ) {
+                    session.copyPathToPasteboard()
+                    onDismiss()
+                }
+            ])
+        }
+
+        // 3. 编辑与视图
+        list.append(
+            CommandActionItem(
+                id: "toggle-pin-window",
+                icon: session.isAlwaysOnTop ? "pin.slash" : "pin",
+                title: session.isAlwaysOnTop ? L10n.t("取消置顶笔记窗口", "Unfloat Window") : L10n.t("置顶笔记窗口", "Float Window on Top"),
+                keywords: "pin top float 置顶 浮窗",
+                keys: ["⇧", "⌘", "P"],
+                group: .editView
+            ) {
+                session.isAlwaysOnTop.toggle()
+                onDismiss()
+            }
+        )
+
+        if session.currentNote != nil {
+            list.append(contentsOf: [
+                CommandActionItem(
+                    id: "find-in-note",
+                    icon: "magnifyingglass",
+                    title: L10n.t("在当前笔记中查找与替换", "Find & Replace in Note"),
+                    keywords: "find search replace query 查找 搜索 替换",
+                    keys: ["⌘", "F"],
+                    group: .editView
+                ) {
+                    onOpenFind()
                 },
                 CommandActionItem(
                     id: "insert-task",
@@ -2330,7 +2607,7 @@ private struct CommandPalettePanel: View {
                     title: L10n.t("插入待办清单 (- [ ])", "Insert Task List (- [ ])"),
                     keywords: "task todo checkbox 任务 待办",
                     keys: ["⇧", "⌘", "L"],
-                    group: 2
+                    group: .editView
                 ) {
                     session.editorController.execCommand("taskList")
                     onDismiss()
@@ -2343,7 +2620,7 @@ private struct CommandPalettePanel: View {
                         : L10n.t("隐藏已完成的任务", "Hide Completed Tasks"),
                     keywords: "hide show completed done task 隐藏 显示 完成 任务",
                     keys: [],
-                    group: 2
+                    group: .editView
                 ) {
                     store.hideCompletedTasks.toggle()
                     session.editorController.setHideCompletedTasks(store.hideCompletedTasks)
@@ -2355,36 +2632,15 @@ private struct CommandPalettePanel: View {
                     title: L10n.t("中英文自动加空格", "Auto-Space CJK & Latin"),
                     keywords: "space cjk typography format 空格 排版 中英文",
                     keys: [],
-                    group: 2
+                    group: .editView
                 ) {
                     session.editorController.execCommand("autoSpace")
-                    onDismiss()
-                },
-                CommandActionItem(
-                    id: "copy-markdown",
-                    icon: "doc.on.clipboard",
-                    title: L10n.t("将笔记复制为 Markdown", "Copy Note as Markdown"),
-                    keywords: "copy markdown 复制",
-                    keys: ["⇧", "⌘", "C"],
-                    group: 2
-                ) {
-                    session.editorController.copyMarkdownToPasteboard()
-                    onDismiss()
-                },
-                CommandActionItem(
-                    id: "copy-path",
-                    icon: "link",
-                    title: L10n.t("复制笔记文件路径", "Copy File Path"),
-                    keywords: "path link 路径 链接",
-                    keys: ["⇧", "⌘", "D"],
-                    group: 2
-                ) {
-                    session.copyPathToPasteboard()
                     onDismiss()
                 }
             ])
         }
 
+        // 4. 偏好与应用
         list.append(
             CommandActionItem(
                 id: "change-save-dir",
@@ -2392,7 +2648,7 @@ private struct CommandPalettePanel: View {
                 title: L10n.t("更改新建保存目录（当前：\(store.newNoteDirectoryName)）", "Change Daily Notes Folder (\(store.newNoteDirectoryName))"),
                 keywords: "folder directory path 目录 文件夹 保存",
                 keys: [],
-                group: 3
+                group: .preferences
             ) {
                 onDismiss()
                 store.pickNewNoteDirectory()
@@ -2406,7 +2662,7 @@ private struct CommandPalettePanel: View {
                 title: L10n.t("切换界面外观（当前：\(store.appearance.label)）", "Appearance (\(store.appearance.label))"),
                 keywords: "theme appearance dark light 深色 浅色 外观",
                 keys: [],
-                group: 3
+                group: .preferences
             ) {
                 let all = AppAppearance.allCases
                 if let idx = all.firstIndex(of: store.appearance) {
@@ -2422,7 +2678,7 @@ private struct CommandPalettePanel: View {
                 title: L10n.t("切换语言（当前：\(store.language.label)）", "Language (\(store.language.label))"),
                 keywords: "language locale chinese english 中文 英文 语言 切换",
                 keys: [],
-                group: 3
+                group: .preferences
             ) {
                 let all = AppLanguage.allCases
                 if let idx = all.firstIndex(of: store.language) {
@@ -2445,7 +2701,7 @@ private struct CommandPalettePanel: View {
                 title: updateItemTitle,
                 keywords: "update upgrade version release 更新 升级 版本 检查",
                 keys: [],
-                group: 3
+                group: .preferences
             ) {
                 onCheckUpdates()
             }
@@ -2458,7 +2714,7 @@ private struct CommandPalettePanel: View {
                 title: L10n.t("重新打开新手引导", "Reopen Setup Guide"),
                 keywords: "onboarding setup guide welcome 引导 新手 配置",
                 keys: [],
-                group: 3
+                group: .preferences
             ) {
                 onDismiss()
                 withAnimation(.easeInOut(duration: 0.22)) {
@@ -2467,6 +2723,24 @@ private struct CommandPalettePanel: View {
             }
         )
 
+        // 5. 底部危险区（删除与退出，细线留白隔开 + 克制警示红）
+        if session.currentNote != nil {
+            list.append(
+                CommandActionItem(
+                    id: "trash-current-note",
+                    icon: "trash",
+                    title: L10n.t("删除当前笔记（移至废纸篓）", "Delete Current Note (Move to Trash)"),
+                    keywords: "delete trash remove 删除 废纸篓 移除 笔记",
+                    keys: [],
+                    group: .danger,
+                    isDanger: true
+                ) {
+                    onDismiss()
+                    session.trashCurrentNote()
+                }
+            )
+        }
+
         list.append(
             CommandActionItem(
                 id: "quit",
@@ -2474,7 +2748,8 @@ private struct CommandPalettePanel: View {
                 title: L10n.t("退出 Obsidian Notes", "Quit Obsidian Notes"),
                 keywords: "quit exit 退出",
                 keys: ["⌘", "Q"],
-                group: 3
+                group: .danger,
+                isDanger: true
             ) {
                 NSApp.terminate(nil)
             }
@@ -2546,7 +2821,7 @@ private struct CommandPalettePanel: View {
 
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 2) {
+                        VStack(alignment: .leading, spacing: 2) {
                             if filteredActions.isEmpty {
                                 Text(L10n.t("未找到匹配的操作", "No matching commands"))
                                     .font(.system(size: 13, weight: .medium))
@@ -2555,17 +2830,30 @@ private struct CommandPalettePanel: View {
                                     .padding(.vertical, 28)
                             } else {
                                 ForEach(Array(filteredActions.enumerated()), id: \.element.id) { idx, item in
-                                    if idx > 0 && filteredActions[idx - 1].group != item.group {
-                                        Rectangle()
-                                            .fill(Color.primary.opacity(0.07))
-                                            .frame(height: 0.5)
-                                            .padding(.vertical, 6)
-                                            .padding(.horizontal, 10)
+                                    let isNewGroup = idx == 0 || filteredActions[idx - 1].group != item.group
+                                    if isNewGroup {
+                                        if idx > 0 {
+                                            Rectangle()
+                                                .fill(Color.primary.opacity(item.group == .danger ? 0.09 : 0.07))
+                                                .frame(height: 0.5)
+                                                .padding(.top, item.group == .danger ? 9 : 6)
+                                                .padding(.bottom, item.group == .danger ? 7 : 4)
+                                                .padding(.horizontal, 10)
+                                        }
+                                        if let header = item.group.sectionTitle {
+                                            Text(header)
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(Color.primary.opacity(0.46))
+                                                .padding(.horizontal, 11)
+                                                .padding(.top, idx == 0 ? 4 : 2)
+                                                .padding(.bottom, 3)
+                                        }
                                     }
                                     CommandPaletteRow(
                                         icon: item.icon,
                                         title: item.title,
                                         keys: item.keys,
+                                        isDanger: item.isDanger,
                                         isHighlighted: idx == selectedIndex.value,
                                         onHover: { selectedIndex.value = idx },
                                         action: item.action
@@ -2634,7 +2922,57 @@ private struct CommandPalettePanel: View {
     }
 }
 
-/// 原生 Liquid Glass 悬浮菜单大卡片（macOS 26+ 原生 .glassEffect；macOS 14–15 高透毛玻璃降级）
+/// 仅在卡片外围扩散的纯形状双层投影（通过 compositingGroup + destinationOut 将卡片内部 100% 抠空，不污染 Liquid Glass 通透度）
+struct FloatingCardOuterShadow: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var cornerRadius: CGFloat = 22
+    var isCapsule: Bool = false
+    var ambientOpacity: Double = 0.20
+    var ambientRadius: CGFloat = 26
+    var ambientOffsetY: CGFloat = 10
+    var contactOpacity: Double = 0.08
+    var contactRadius: CGFloat = 5
+    var contactOffsetY: CGFloat = 2
+
+    var body: some View {
+        let darkBoost: Double = colorScheme == .dark ? 1.8 : 1.0
+        let spread = ambientRadius * 2.5 + abs(ambientOffsetY) + 12
+
+        ZStack {
+            cardShape
+                .fill(Color.black)
+                .shadow(
+                    color: Color.black.opacity(min(0.65, ambientOpacity * darkBoost)),
+                    radius: ambientRadius,
+                    x: 0,
+                    y: ambientOffsetY
+                )
+                .shadow(
+                    color: Color.black.opacity(min(0.32, contactOpacity * darkBoost)),
+                    radius: contactRadius,
+                    x: 0,
+                    y: contactOffsetY
+                )
+
+            cardShape
+                .fill(Color.black)
+                .blendMode(.destinationOut)
+        }
+        .padding(spread)
+        .drawingGroup(opaque: false)
+        .padding(-spread)
+        .allowsHitTesting(false)
+    }
+
+    private var cardShape: AnyShape {
+        isCapsule
+            ? AnyShape(Capsule())
+            : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+}
+
+/// 原生 Liquid Glass 悬浮菜单大卡片（macOS 26+ 原生 .glassEffect + 外扩散立体投影；macOS 14–15 高透毛玻璃降级）
 private struct LiquidGlassMenuCard<Content: View>: View {
     var cornerRadius: CGFloat = 22
     @ViewBuilder let content: () -> Content
@@ -2643,6 +2981,17 @@ private struct LiquidGlassMenuCard<Content: View>: View {
         if #available(macOS 26.0, *) {
             content()
                 .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius, style: .continuous))
+                .background(
+                    FloatingCardOuterShadow(
+                        cornerRadius: cornerRadius,
+                        ambientOpacity: 0.20,
+                        ambientRadius: 26,
+                        ambientOffsetY: 10,
+                        contactOpacity: 0.08,
+                        contactRadius: 5,
+                        contactOffsetY: 2
+                    )
+                )
         } else {
             FloatingGlassCard(cornerRadius: cornerRadius) {
                 content()
@@ -2707,6 +3056,7 @@ private struct CommandPaletteRow: View {
     let icon: String
     let title: String
     let keys: [String]
+    var isDanger: Bool = false
     var isHighlighted: Bool = false
     let onHover: () -> Void
     let action: () -> Void
@@ -2715,17 +3065,38 @@ private struct CommandPaletteRow: View {
         keys.joined(separator: " ")
     }
 
+    private var dangerForeground: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(calibratedRed: 1.0, green: 0.44, blue: 0.40, alpha: 1.0)
+                : NSColor(calibratedRed: 0.82, green: 0.19, blue: 0.16, alpha: 1.0)
+        })
+    }
+
     var body: some View {
+        let iconColor: Color = isDanger
+            ? dangerForeground.opacity(isHighlighted ? 0.96 : 0.82)
+            : (isHighlighted ? Color.primary.opacity(0.95) : Color.primary.opacity(0.72))
+        let titleColor: Color = isDanger
+            ? dangerForeground.opacity(isHighlighted ? 1.0 : 0.88)
+            : Color.primary.opacity(isHighlighted ? 0.96 : 0.88)
+        let keyColor: Color = isDanger
+            ? dangerForeground.opacity(isHighlighted ? 0.78 : 0.56)
+            : Color.primary.opacity(isHighlighted ? 0.68 : 0.44)
+        let highlightBg: Color = isDanger
+            ? Color.red.opacity(0.11)
+            : Color.raycastPanelHighlightRow
+
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon)
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(isHighlighted ? Color.primary.opacity(0.95) : Color.primary.opacity(0.72))
+                    .foregroundStyle(iconColor)
                     .frame(width: 22, alignment: .center)
 
                 Text(title)
                     .font(.system(size: 13.5, weight: isHighlighted ? .medium : .regular))
-                    .foregroundStyle(Color.primary.opacity(isHighlighted ? 0.96 : 0.88))
+                    .foregroundStyle(titleColor)
                     .lineLimit(1)
 
                 Spacer(minLength: 8)
@@ -2733,7 +3104,7 @@ private struct CommandPaletteRow: View {
                 if !keys.isEmpty {
                     Text(shortcutDisplay)
                         .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(Color.primary.opacity(isHighlighted ? 0.68 : 0.44))
+                        .foregroundStyle(keyColor)
                         .tracking(0.3)
                         .fixedSize()
                 }
@@ -2742,7 +3113,7 @@ private struct CommandPaletteRow: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(isHighlighted ? Color.raycastPanelHighlightRow : Color.clear)
+                    .fill(isHighlighted ? highlightBg : Color.clear)
                     .animation(.easeOut(duration: 0.11), value: isHighlighted)
             )
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -2775,6 +3146,146 @@ private enum BrowseNoteEntry: Identifiable {
     }
 }
 
+private struct NoteSearchMatch {
+    let isTitleMatch: Bool
+    let snippet: String?
+}
+
+private enum NoteContentSearchHelper {
+    static func tokens(from query: String) -> [String] {
+        query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+    }
+
+    static func evaluate(title: String, folder: String, body: String?, tokens: [String]) -> NoteSearchMatch? {
+        guard !tokens.isEmpty else {
+            return NoteSearchMatch(isTitleMatch: true, snippet: nil)
+        }
+        let titleMatched = tokens.allSatisfy { token in
+            title.localizedCaseInsensitiveContains(token) || folder.localizedCaseInsensitiveContains(token)
+        }
+        if titleMatched {
+            let snippet = body.flatMap { extractSnippet(from: $0, tokens: tokens) }
+            return NoteSearchMatch(isTitleMatch: true, snippet: snippet)
+        }
+        guard let body, !body.isEmpty else { return nil }
+        let combinedMatched = tokens.allSatisfy { token in
+            title.localizedCaseInsensitiveContains(token) ||
+            folder.localizedCaseInsensitiveContains(token) ||
+            body.localizedCaseInsensitiveContains(token)
+        }
+        guard combinedMatched else { return nil }
+        let snippet = extractSnippet(from: body, tokens: tokens)
+        return NoteSearchMatch(isTitleMatch: false, snippet: snippet)
+    }
+
+    /// 从正文中定位首个命中关键词的上下文行，轻度清洗 Markdown 符号并截取紧凑摘要
+    static func extractSnippet(from body: String, tokens: [String]) -> String? {
+        guard !tokens.isEmpty else { return nil }
+        let lines = body.components(separatedBy: .newlines)
+        var bestLine: String?
+        var bestTokenRange: Range<String.Index>?
+
+        // 优先找同一行命中最多关键词的行
+        var bestScore = 0
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            var score = 0
+            var firstRange: Range<String.Index>?
+            for token in tokens {
+                if let r = trimmed.range(of: token, options: [.caseInsensitive, .diacriticInsensitive]) {
+                    score += 1
+                    if firstRange == nil || r.lowerBound < firstRange!.lowerBound {
+                        firstRange = r
+                    }
+                }
+            }
+            if score > bestScore {
+                bestScore = score
+                bestLine = trimmed
+                bestTokenRange = firstRange
+                if score == tokens.count { break }
+            }
+        }
+
+        guard let line = bestLine else { return nil }
+        let cleaned = cleanMarkdownLine(line)
+        guard !cleaned.isEmpty else { return nil }
+
+        // 重新在清洗后的文本上找首个命中位置用于居中截取
+        var anchorRange: Range<String.Index>?
+        for token in tokens {
+            if let r = cleaned.range(of: token, options: [.caseInsensitive, .diacriticInsensitive]) {
+                if anchorRange == nil || r.lowerBound < anchorRange!.lowerBound {
+                    anchorRange = r
+                }
+            }
+        }
+        let targetRange = anchorRange ?? bestTokenRange
+        guard let r = targetRange, r.lowerBound >= cleaned.startIndex, r.upperBound <= cleaned.endIndex else {
+            return String(cleaned.prefix(56))
+        }
+
+        let matchOffset = cleaned.distance(from: cleaned.startIndex, to: r.lowerBound)
+        let totalCount = cleaned.count
+        if totalCount <= 58 {
+            return cleaned
+        }
+
+        let startOffset = max(0, matchOffset - 16)
+        let endOffset = min(totalCount, startOffset + 56)
+        let startIdx = cleaned.index(cleaned.startIndex, offsetBy: startOffset)
+        let endIdx = cleaned.index(cleaned.startIndex, offsetBy: endOffset)
+        var slice = String(cleaned[startIdx..<endIdx]).trimmingCharacters(in: .whitespaces)
+        if startOffset > 0 { slice = "…" + slice }
+        if endOffset < totalCount { slice += "…" }
+        return slice
+    }
+
+    private static func cleanMarkdownLine(_ line: String) -> String {
+        var s = line
+        // 去掉行首任务框 / 列表 / 标题 / 引用标记
+        let prefixes = ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "- ", "* ", "> "]
+        for p in prefixes where s.hasPrefix(p) {
+            s = String(s.dropFirst(p.count))
+            break
+        }
+        while s.hasPrefix("#") {
+            s = String(s.dropFirst())
+        }
+        s = s.trimmingCharacters(in: .whitespaces)
+        // 轻度清理常见行内标记
+        s = s.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "==", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "[[", with: "")
+            .replacingOccurrences(of: "]]", with: "")
+        return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    static func highlightedAttributedString(text: String, tokens: [String]) -> AttributedString {
+        var attr = AttributedString(text)
+        guard !tokens.isEmpty else { return attr }
+        for token in tokens where !token.isEmpty {
+            var searchStart = text.startIndex
+            while searchStart < text.endIndex,
+                  let range = text.range(of: token, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<text.endIndex) {
+                if let attrStart = AttributedString.Index(range.lowerBound, within: attr),
+                   let attrEnd = AttributedString.Index(range.upperBound, within: attr) {
+                    attr[attrStart..<attrEnd].foregroundColor = .accentColor
+                    attr[attrStart..<attrEnd].font = .custom("PingFang SC", size: 11.5).weight(.semibold)
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return attr
+    }
+}
+
 private struct PinnedNotesPanel: View {
     @ObservedObject var session: NoteWindowSession
     @ObservedObject var store: PinnedNotesStore
@@ -2784,42 +3295,88 @@ private struct PinnedNotesPanel: View {
     @StateObject private var keyboardNavTick = LocalState(0)
     @StateObject private var folderNotesState = LocalState<[FolderNoteItem]>([])
     @StateObject private var pinnedMetaCache = LocalState<[UUID: (charCount: Int, relativeTime: String)]>([:])
+    @StateObject private var noteBodyCache = LocalState<[String: String]>([:])
+    @StateObject private var bodyLoadToken = LocalState(0)
 
-    private var pinnedNotes: [PinnedNote] {
-        let q = search.value.trimmingCharacters(in: .whitespaces)
-        return store.notes.filter { note in
-            guard note.pinnedToTop else { return false }
-            if q.isEmpty { return true }
-            return note.displayTitle.localizedCaseInsensitiveContains(q) ||
-                note.folderHint.localizedCaseInsensitiveContains(q)
-        }
+    private var searchTokens: [String] {
+        NoteContentSearchHelper.tokens(from: search.value)
     }
 
-    private var regularPinnedNotes: [PinnedNote] {
-        let q = search.value.trimmingCharacters(in: .whitespaces)
-        return store.notes.filter { note in
-            guard !note.pinnedToTop else { return false }
-            if q.isEmpty { return true }
-            return note.displayTitle.localizedCaseInsensitiveContains(q) ||
-                note.folderHint.localizedCaseInsensitiveContains(q)
+    private var pinnedMatches: [(note: PinnedNote, match: NoteSearchMatch)] {
+        let tokens = searchTokens
+        let bodies = noteBodyCache.value
+        var titleHits: [(PinnedNote, NoteSearchMatch)] = []
+        var bodyHits: [(PinnedNote, NoteSearchMatch)] = []
+        for note in store.notes where note.pinnedToTop {
+            let path = note.fileURL.standardizedFileURL.path
+            if let match = NoteContentSearchHelper.evaluate(
+                title: note.displayTitle,
+                folder: note.folderHint,
+                body: bodies[path],
+                tokens: tokens
+            ) {
+                if match.isTitleMatch {
+                    titleHits.append((note, match))
+                } else {
+                    bodyHits.append((note, match))
+                }
+            }
         }
+        return titleHits + bodyHits
     }
 
-    private var filteredFolderNotes: [FolderNoteItem] {
+    private var regularPinnedMatches: [(note: PinnedNote, match: NoteSearchMatch)] {
+        let tokens = searchTokens
+        let bodies = noteBodyCache.value
+        var titleHits: [(PinnedNote, NoteSearchMatch)] = []
+        var bodyHits: [(PinnedNote, NoteSearchMatch)] = []
+        for note in store.notes where !note.pinnedToTop {
+            let path = note.fileURL.standardizedFileURL.path
+            if let match = NoteContentSearchHelper.evaluate(
+                title: note.displayTitle,
+                folder: note.folderHint,
+                body: bodies[path],
+                tokens: tokens
+            ) {
+                if match.isTitleMatch {
+                    titleHits.append((note, match))
+                } else {
+                    bodyHits.append((note, match))
+                }
+            }
+        }
+        return titleHits + bodyHits
+    }
+
+    private var folderMatches: [(item: FolderNoteItem, match: NoteSearchMatch)] {
         let pinnedPaths = Set(store.notes.map { $0.fileURL.standardizedFileURL.path })
-        let q = search.value.trimmingCharacters(in: .whitespaces)
-        return folderNotesState.value.filter { item in
-            guard !pinnedPaths.contains(item.url.standardizedFileURL.path) else { return false }
-            if q.isEmpty { return true }
-            return item.title.localizedCaseInsensitiveContains(q) ||
-                item.folderLabel.localizedCaseInsensitiveContains(q)
+        let tokens = searchTokens
+        let bodies = noteBodyCache.value
+        var titleHits: [(FolderNoteItem, NoteSearchMatch)] = []
+        var bodyHits: [(FolderNoteItem, NoteSearchMatch)] = []
+        for item in folderNotesState.value {
+            let path = item.url.standardizedFileURL.path
+            guard !pinnedPaths.contains(path) else { continue }
+            if let match = NoteContentSearchHelper.evaluate(
+                title: item.title,
+                folder: item.folderLabel,
+                body: bodies[path],
+                tokens: tokens
+            ) {
+                if match.isTitleMatch {
+                    titleHits.append((item, match))
+                } else {
+                    bodyHits.append((item, match))
+                }
+            }
         }
+        return titleHits + bodyHits
     }
 
-    private var allVisibleEntries: [BrowseNoteEntry] {
-        pinnedNotes.map { .pinned($0) } +
-        regularPinnedNotes.map { .pinned($0) } +
-        filteredFolderNotes.map { .folder($0) }
+    private var allVisibleEntries: [(entry: BrowseNoteEntry, snippet: String?)] {
+        pinnedMatches.map { (.pinned($0.note), $0.match.snippet) } +
+        regularPinnedMatches.map { (.pinned($0.note), $0.match.snippet) } +
+        folderMatches.map { (.folder($0.item), $0.match.snippet) }
     }
 
     private var currentNotePath: String? {
@@ -2829,6 +3386,44 @@ private struct PinnedNotesPanel: View {
     private func reloadFolderNotes() {
         let pinnedPaths = Set(store.notes.map { $0.fileURL.standardizedFileURL.path })
         folderNotesState.value = store.scanDirectoryNotes(excludingPaths: pinnedPaths)
+        reloadNoteBodyCache()
+    }
+
+    private func reloadNoteBodyCache() {
+        bodyLoadToken.value += 1
+        let expectedToken = bodyLoadToken.value
+        var uniqueURLs: [String: URL] = [:]
+        for note in store.notes {
+            let url = note.fileURL.standardizedFileURL
+            uniqueURLs[url.path] = url
+        }
+        for item in folderNotesState.value {
+            let url = item.url.standardizedFileURL
+            uniqueURLs[url.path] = url
+        }
+        let targets = Array(uniqueURLs)
+        let cacheState = noteBodyCache
+        let tokenState = bodyLoadToken
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let maxBytes = 512 * 1024
+            var loaded: [String: String] = [:]
+            loaded.reserveCapacity(targets.count)
+            for (path, url) in targets {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                   let size = attrs[.size] as? Int,
+                   size > maxBytes {
+                    continue
+                }
+                if let raw = try? String(contentsOf: url, encoding: .utf8) {
+                    loaded[path] = FileSyncManager.splitFrontmatter(raw).body
+                }
+            }
+            DispatchQueue.main.async {
+                guard tokenState.value == expectedToken else { return }
+                cacheState.value = loaded
+            }
+        }
     }
 
     private func reloadPinnedMetaCache() {
@@ -2852,8 +3447,10 @@ private struct PinnedNotesPanel: View {
 
     var body: some View {
         let entries = allVisibleEntries
-        let pCount = pinnedNotes.count
-        let rCount = regularPinnedNotes.count
+        let pCount = pinnedMatches.count
+        let rCount = regularPinnedMatches.count
+        let fCount = folderMatches.count
+        let tokens = searchTokens
 
         LiquidGlassMenuCard(cornerRadius: 22) {
             VStack(spacing: 0) {
@@ -2864,7 +3461,7 @@ private struct PinnedNotesPanel: View {
                         .foregroundStyle(Color.primary.opacity(0.46))
 
                     AutoFocusSearchField(
-                        placeholder: L10n.t("搜索笔记…", "Search notes…"),
+                        placeholder: L10n.t("搜索标题或内容…", "Search titles or content…"),
                         text: $search.value,
                         onMoveUp: {
                             guard !entries.isEmpty else { return }
@@ -2879,7 +3476,7 @@ private struct PinnedNotesPanel: View {
                         onSubmit: {
                             let idx = min(max(0, selectedIndex.value), max(0, entries.count - 1))
                             if entries.indices.contains(idx) {
-                                openEntry(entries[idx])
+                                openEntry(entries[idx].entry)
                             }
                         },
                         onCancel: onDismiss
@@ -2934,7 +3531,8 @@ private struct PinnedNotesPanel: View {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(alignment: .leading, spacing: 2) {
-                                ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                                ForEach(Array(entries.enumerated()), id: \.element.entry.id) { idx, row in
+                                    let entry = row.entry
                                     if idx == 0 && pCount > 0 {
                                         Text(L10n.t("已置顶", "Pinned"))
                                             .font(.system(size: 11, weight: .semibold))
@@ -2960,7 +3558,7 @@ private struct PinnedNotesPanel: View {
                                             .padding(.bottom, 4)
                                     }
 
-                                    if idx == pCount + rCount && !filteredFolderNotes.isEmpty {
+                                    if idx == pCount + rCount && fCount > 0 {
                                         if pCount > 0 || rCount > 0 {
                                             Rectangle()
                                                 .fill(Color.primary.opacity(0.07))
@@ -2971,7 +3569,7 @@ private struct PinnedNotesPanel: View {
                                         HStack(spacing: 5) {
                                             Image(systemName: "folder")
                                                 .font(.system(size: 10.5, weight: .semibold))
-                                            Text(L10n.t("\(store.newNoteDirectoryName) 文件夹（\(filteredFolderNotes.count)）", "\(store.newNoteDirectoryName) (\(filteredFolderNotes.count))"))
+                                            Text(L10n.t("\(store.newNoteDirectoryName) 文件夹（\(fCount)）", "\(store.newNoteDirectoryName) (\(fCount))"))
                                                 .font(.system(size: 11, weight: .semibold))
                                         }
                                         .foregroundStyle(Color.primary.opacity(0.46))
@@ -2985,6 +3583,8 @@ private struct PinnedNotesPanel: View {
                                         PinnedNoteRow(
                                             note: note,
                                             meta: pinnedMetaCache.value[note.id],
+                                            snippet: row.snippet,
+                                            highlightTokens: tokens,
                                             isCurrent: currentNotePath == note.fileURL.standardizedFileURL.path,
                                             isHighlighted: idx == selectedIndex.value,
                                             onHover: { selectedIndex.value = idx },
@@ -3008,6 +3608,8 @@ private struct PinnedNotesPanel: View {
                                     case .folder(let item):
                                         FolderNoteRow(
                                             item: item,
+                                            snippet: row.snippet,
+                                            highlightTokens: tokens,
                                             isCurrent: currentNotePath == item.url.standardizedFileURL.path,
                                             isHighlighted: idx == selectedIndex.value,
                                             onHover: { selectedIndex.value = idx },
@@ -3035,11 +3637,11 @@ private struct PinnedNotesPanel: View {
                             .padding(.bottom, 8)
                         }
                         // 自适应紧凑高度：不留丑陋大白空，条目多时流畅滚动
-                        .frame(maxHeight: min(CGFloat(max(entries.count, 1)) * 62 + 54, 380))
+                        .frame(maxHeight: min(CGFloat(max(entries.count, 1)) * (tokens.isEmpty ? 62 : 76) + 54, 400))
                         .onChange(of: keyboardNavTick.value) { _, _ in
                             let idx = selectedIndex.value
                             guard entries.indices.contains(idx) else { return }
-                            let targetID = entries[idx].id
+                            let targetID = entries[idx].entry.id
                             DispatchQueue.main.async {
                                 withAnimation(.easeOut(duration: 0.12)) {
                                     proxy.scrollTo(targetID, anchor: .center)
@@ -3135,6 +3737,8 @@ private struct NotesFooterCapsuleButton: View {
 
 private struct FolderNoteRow: View {
     let item: FolderNoteItem
+    var snippet: String? = nil
+    var highlightTokens: [String] = []
     let isCurrent: Bool
     let isHighlighted: Bool
     let onHover: () -> Void
@@ -3174,6 +3778,14 @@ private struct FolderNoteRow: View {
                         .lineLimit(1)
                 }
                 .lineLimit(1)
+
+                if let snippet, !snippet.isEmpty {
+                    Text(NoteContentSearchHelper.highlightedAttributedString(text: snippet, tokens: highlightTokens))
+                        .font(.custom("PingFang SC", size: 11.5))
+                        .foregroundStyle(.secondary.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
 
             Spacer(minLength: 6)
@@ -3223,6 +3835,8 @@ private struct FolderNoteRow: View {
 private struct PinnedNoteRow: View {
     let note: PinnedNote
     let meta: (charCount: Int, relativeTime: String)?
+    var snippet: String? = nil
+    var highlightTokens: [String] = []
     let isCurrent: Bool
     let isHighlighted: Bool
     let onHover: () -> Void
@@ -3266,6 +3880,14 @@ private struct PinnedNoteRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .lineLimit(1)
+
+                if let snippet, !snippet.isEmpty {
+                    Text(NoteContentSearchHelper.highlightedAttributedString(text: snippet, tokens: highlightTokens))
+                        .font(.custom("PingFang SC", size: 11.5))
+                        .foregroundStyle(.secondary.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
 
             Spacer(minLength: 6)
@@ -3343,9 +3965,20 @@ private final class CalendarViewState: ObservableObject {
     @Published var clickedDate: Date? = nil
     @Published var filterTab: CalendarFilterTab = .all
     @Published var statsByDay: [String: DayTaskSummary] = [:]
+    @Published var expandedNoteIDs: Set<String> = []
 
     init() {
         self.displayMonth = Date()
+    }
+
+    func toggleNoteExpanded(_ noteID: String) {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            if expandedNoteIDs.contains(noteID) {
+                expandedNoteIDs.remove(noteID)
+            } else {
+                expandedNoteIDs.insert(noteID)
+            }
+        }
     }
 
     var activeDetailDate: Date {
@@ -3451,7 +4084,10 @@ private struct CalendarTaskPanel: View {
     }
 
     private var totalVisibleRows: Int {
-        visibleNotes.count + visibleItems.count
+        let expandedChangeRows = visibleNotes.reduce(0) { sum, note in
+            sum + (state.expandedNoteIDs.contains(note.id) ? note.changes.count : 0)
+        }
+        return visibleNotes.count + expandedChangeRows + visibleItems.count
     }
 
     private var selectedDateLabel: String {
@@ -3556,6 +4192,32 @@ private struct CalendarTaskPanel: View {
                                         state.clickedDate = date
                                     }
                                     state.filterTab = .all
+                                    state.expandedNoteIDs.removeAll()
+                                }
+                            }
+                            .contextMenu {
+                                let shortLabel = Self.shortDateLabel(date)
+                                Button {
+                                    onDismiss()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                        session.editorController.applyDueDate(date: key, time: "")
+                                    }
+                                } label: {
+                                    Label(
+                                        L10n.t("给当前任务加上日期（\(shortLabel)）", "Assign \(shortLabel) to Current Task"),
+                                        systemImage: "calendar.badge.clock"
+                                    )
+                                }
+                                Button {
+                                    onDismiss()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                        session.editorController.createScheduledTask(date: key, time: "")
+                                    }
+                                } label: {
+                                    Label(
+                                        L10n.t("新建 \(shortLabel) 的定时任务", "New Task Due on \(shortLabel)"),
+                                        systemImage: "plus.circle"
+                                    )
                                 }
                             }
                         } else {
@@ -3629,18 +4291,28 @@ private struct CalendarTaskPanel: View {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(visibleNotes) { note in
-                                    CalendarNotePreviewRow(item: note) {
-                                        openFromCalendar(url: note.sourceURL, targetTask: nil)
-                                    }
+                                    CalendarNotePreviewRow(
+                                        item: note,
+                                        isExpanded: state.expandedNoteIDs.contains(note.id),
+                                        onToggleExpand: {
+                                            state.toggleNoteExpanded(note.id)
+                                        },
+                                        onTapNote: {
+                                            openFromCalendar(url: note.sourceURL, targetTask: nil, targetLine: nil)
+                                        },
+                                        onTapChange: { change in
+                                            openFromCalendar(url: change.sourceURL, targetTask: nil, targetLine: change)
+                                        }
+                                    )
                                 }
                                 ForEach(visibleItems) { item in
                                     CalendarTaskPreviewRow(item: item) {
-                                        openFromCalendar(url: item.sourceURL, targetTask: item)
+                                        openFromCalendar(url: item.sourceURL, targetTask: item, targetLine: nil)
                                     }
                                 }
                             }
                         }
-                        .frame(height: min(CGFloat(totalVisibleRows) * 30, 148))
+                        .frame(height: min(CGFloat(totalVisibleRows) * 30, 224))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -3653,8 +4325,23 @@ private struct CalendarTaskPanel: View {
         }
     }
 
-    private func openFromCalendar(url: URL, targetTask: CalendarTaskItem?) {
-        session.openFromCalendar(url: url, targetTask: targetTask)
+    private static func shortDateLabel(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        if L10n.isChinese {
+            fmt.dateFormat = "M月d日"
+        } else {
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "MMM d"
+        }
+        return fmt.string(from: date)
+    }
+
+    private func openFromCalendar(
+        url: URL,
+        targetTask: CalendarTaskItem?,
+        targetLine: CalendarNoteChangeItem?
+    ) {
+        session.openFromCalendar(url: url, targetTask: targetTask, targetLine: targetLine)
         onDismiss()
     }
 }
@@ -3849,8 +4536,12 @@ private struct DayCornerBadge: View {
 
 private struct CalendarNotePreviewRow: View {
     let item: CalendarNoteItem
-    let onTap: () -> Void
+    let isExpanded: Bool
+    let onToggleExpand: () -> Void
+    let onTapNote: () -> Void
+    let onTapChange: (CalendarNoteChangeItem) -> Void
     @StateObject private var hover = LocalState(false)
+    @StateObject private var toggleHover = LocalState(false)
 
     private var timeLabel: String {
         guard item.activityDate != .distantPast else { return "" }
@@ -3859,36 +4550,67 @@ private struct CalendarNotePreviewRow: View {
         return fmt.string(from: item.activityDate)
     }
 
+    private var hasChanges: Bool {
+        !item.changes.isEmpty
+    }
+
     var body: some View {
         let badgeColor = Color(red: 0.90, green: 0.52, blue: 0.10)
 
-        Button(action: onTap) {
-            HStack(spacing: 7) {
-                Text(L10n.t("笔记", "Note"))
-                    .font(.custom("PingFang SC", size: 10).weight(.semibold))
-                    .foregroundStyle(badgeColor)
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                            .fill(badgeColor.opacity(0.13))
-                    )
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Button(action: onTapNote) {
+                    HStack(spacing: 7) {
+                        Text(L10n.t("笔记", "Note"))
+                            .font(.custom("PingFang SC", size: 10).weight(.semibold))
+                            .foregroundStyle(badgeColor)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                    .fill(badgeColor.opacity(0.13))
+                            )
 
-                Text(item.title)
-                    .font(.custom("PingFang SC", size: 12.5).weight(.medium))
-                    .foregroundStyle(Color.primary.opacity(0.92))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                        Text(item.title)
+                            .font(.custom("PingFang SC", size: 12.5).weight(.medium))
+                            .foregroundStyle(Color.primary.opacity(0.92))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
-                if !item.preview.isEmpty {
-                    Text(item.preview)
-                        .font(.custom("PingFang SC", size: 11.5))
-                        .foregroundStyle(.secondary.opacity(0.82))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        if !hasChanges && !item.preview.isEmpty {
+                            Text(item.preview)
+                                .font(.custom("PingFang SC", size: 11.5))
+                                .foregroundStyle(.secondary.opacity(0.82))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 2)
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
 
-                Spacer(minLength: 4)
+                if hasChanges {
+                    Button(action: onToggleExpand) {
+                        HStack(spacing: 3) {
+                            Text(L10n.t("\(item.changes.count) 条改动", "\(item.changes.count) edits"))
+                                .font(.custom("PingFang SC", size: 10).weight(.medium))
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(badgeColor.opacity(isExpanded || toggleHover.value ? 0.98 : 0.85))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(badgeColor.opacity(isExpanded ? 0.16 : (toggleHover.value ? 0.14 : 0.09)))
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { toggleHover.value = $0 }
+                }
 
                 if !timeLabel.isEmpty {
                     Text(timeLabel)
@@ -3899,9 +4621,77 @@ private struct CalendarNotePreviewRow: View {
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 4.5)
-            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
+            )
+            .onHover { hover.value = $0 }
+
+            if hasChanges && isExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(item.changes) { change in
+                        CalendarNoteChangeSubRow(change: change) {
+                            onTapChange(change)
+                        }
+                    }
+                }
+                .padding(.leading, 14)
+                .overlay(
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.09))
+                        .frame(width: 1)
+                        .padding(.vertical, 3),
+                    alignment: .leading
+                )
+                .padding(.leading, 10)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+    }
+}
+
+private struct CalendarNoteChangeSubRow: View {
+    let change: CalendarNoteChangeItem
+    let onTap: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    private var badgeInfo: (text: String, color: Color) {
+        switch change.kind {
+        case .added:
+            return (L10n.t("新增", "Add"), Color(red: 0.09, green: 0.45, blue: 0.94))
+        case .modified:
+            return (L10n.t("更改", "Edit"), Color(red: 0.90, green: 0.52, blue: 0.10))
+        }
+    }
+
+    var body: some View {
+        let badge = badgeInfo
+
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Text(badge.text)
+                    .font(.custom("PingFang SC", size: 9.5).weight(.semibold))
+                    .foregroundStyle(badge.color)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(badge.color.opacity(0.11))
+                    )
+
+                Text(change.text)
+                    .font(.custom("PingFang SC", size: 11.5))
+                    .foregroundStyle(Color.primary.opacity(0.84))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 2)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3.5)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(hover.value ? Color.primary.opacity(0.06) : Color.clear)
             )
         }
@@ -3927,6 +4717,9 @@ private struct CalendarTaskPreviewRow: View {
             if item.isCompleted {
                 let shortDate = item.completedDate.map { String($0.suffix(5)) } ?? ""
                 return (shortDate.isEmpty ? L10n.t("已完", "Done") : L10n.t("已完 \(shortDate)", "Done \(shortDate)"), Color(red: 0.14, green: 0.72, blue: 0.42))
+            }
+            if let dueTime = item.dueTime, !dueTime.isEmpty {
+                return (dueTime, Color(red: 0.90, green: 0.52, blue: 0.10))
             }
             return (L10n.t("到期", "Due"), Color(red: 0.90, green: 0.52, blue: 0.10))
         }
@@ -4788,5 +5581,324 @@ private struct UpdateReleaseNotesView: View {
             return parsed
         }
         return AttributedString(text)
+    }
+}
+
+// MARK: - ⌘F 页内悬浮液态玻璃查找栏（1:1 对标 Raycast Notes 胶囊视觉与交互）
+
+private struct FindBarTextField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    let focusToken: Int
+    var onSubmit: () -> Void
+    var onShiftSubmit: (() -> Void)? = nil
+    var onTab: (() -> Void)? = nil
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.placeholderString = placeholder
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13.8, weight: .regular)
+        field.textColor = .labelColor
+        field.lineBreakMode = .byTruncatingHead
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.delegate = context.coordinator
+        field.stringValue = text
+        context.coordinator.lastFocusToken = focusToken
+        DispatchQueue.main.async {
+            field.window?.makeFirstResponder(field)
+            if !field.stringValue.isEmpty {
+                field.selectText(nil)
+            }
+        }
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
+        }
+        if nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            DispatchQueue.main.async {
+                nsView.window?.makeFirstResponder(nsView)
+                if !nsView.stringValue.isEmpty {
+                    nsView.selectText(nil)
+                }
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: FindBarTextField
+        var lastFocusToken: Int = -1
+
+        init(parent: FindBarTextField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if textView.hasMarkedText() {
+                return false
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                let isShift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+                if isShift, let onShiftSubmit = parent.onShiftSubmit {
+                    onShiftSubmit()
+                } else {
+                    parent.onSubmit()
+                }
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onCancel()
+                return true
+            }
+            if (commandSelector == #selector(NSResponder.insertTab(_:)) ||
+                commandSelector == #selector(NSResponder.insertBacktab(_:))),
+               let onTab = parent.onTab {
+                onTab()
+                return true
+            }
+            return false
+        }
+    }
+}
+
+private struct FindBarCircleButton: View {
+    let systemName: String
+    let isDisabled: Bool
+    let helpText: String
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 16.5, weight: .regular))
+                .foregroundStyle(
+                    Color.primary.opacity(
+                        isDisabled ? 0.24 : (hover.value ? 0.86 : 0.58)
+                    )
+                )
+                .frame(width: 22, height: 22)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.11)) {
+                hover.value = hovering
+            }
+        }
+        .help(helpText)
+    }
+}
+
+private struct FindBarTextActionButton: View {
+    let title: String
+    let isDisabled: Bool
+    let action: () -> Void
+    @StateObject private var hover = LocalState(false)
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.custom("PingFang SC", size: 11.5).weight(.medium))
+                .foregroundStyle(Color.primary.opacity(isDisabled ? 0.30 : (hover.value ? 0.96 : 0.78)))
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(
+                    Capsule()
+                        .fill(Color.primary.opacity(isDisabled ? 0.04 : (hover.value ? 0.13 : 0.075)))
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.11)) {
+                hover.value = hovering
+            }
+        }
+    }
+}
+
+private struct EditorFindBarView: View {
+    @Binding var query: String
+    @Binding var replaceText: String
+    @Binding var isReplaceExpanded: Bool
+    let findFocusToken: Int
+    let replaceFocusToken: Int
+    let findState: EditorFindState
+    let onQueryChanged: (String) -> Void
+    let onFindPrevious: () -> Void
+    let onFindNext: () -> Void
+    let onReplaceCurrent: () -> Void
+    let onReplaceAll: () -> Void
+    let onFocusFind: () -> Void
+    let onFocusReplace: () -> Void
+    let onClose: () -> Void
+
+    @StateObject private var chevronHover = LocalState(false)
+
+    private var hasMatches: Bool {
+        findState.totalMatches > 0
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 第一行：> 展开按钮 + 查找输入框 + 1/138 计数 + 圆形 ←/→ + 分隔线 + 圆形 ×
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.spring(response: 0.20, dampingFraction: 0.88)) {
+                        isReplaceExpanded.toggle()
+                    }
+                    if isReplaceExpanded {
+                        onFocusReplace()
+                    } else {
+                        onFocusFind()
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.primary.opacity(chevronHover.value ? 0.82 : 0.50))
+                        .rotationEffect(.degrees(isReplaceExpanded ? 90 : 0))
+                        .frame(width: 24, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.11)) {
+                        chevronHover.value = hovering
+                    }
+                }
+                .help(L10n.t("展开 / 收起替换", "Toggle Replace"))
+
+                FindBarTextField(
+                    placeholder: L10n.t("查找…", "Find…"),
+                    text: $query,
+                    focusToken: findFocusToken,
+                    onSubmit: {
+                        if hasMatches { onFindNext() }
+                    },
+                    onShiftSubmit: {
+                        if hasMatches { onFindPrevious() }
+                    },
+                    onTab: isReplaceExpanded ? { onFocusReplace() } : nil,
+                    onCancel: onClose
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 18)
+                .onChange(of: query) { _, newValue in
+                    onQueryChanged(newValue)
+                }
+
+                if !query.isEmpty {
+                    Text(findState.displayText)
+                        .font(.system(size: 13, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.primary.opacity(hasMatches ? 0.58 : 0.34))
+                        .fixedSize()
+                        .padding(.trailing, 2)
+                }
+
+                HStack(spacing: 3) {
+                    FindBarCircleButton(
+                        systemName: "arrow.left.circle.fill",
+                        isDisabled: !hasMatches,
+                        helpText: L10n.t("上一处匹配", "Previous Match"),
+                        action: onFindPrevious
+                    )
+
+                    FindBarCircleButton(
+                        systemName: "arrow.right.circle.fill",
+                        isDisabled: !hasMatches,
+                        helpText: L10n.t("下一处匹配", "Next Match"),
+                        action: onFindNext
+                    )
+                }
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(width: 1, height: 15)
+                    .padding(.horizontal, 2)
+
+                FindBarCircleButton(
+                    systemName: "xmark.circle.fill",
+                    isDisabled: false,
+                    helpText: L10n.t("关闭查找 (Esc)", "Close Find (Esc)"),
+                    action: onClose
+                )
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 10)
+            .frame(height: 40)
+
+            // 第二行（可选展开）：替换输入框 + 替换 / 全部 胶囊按钮
+            if isReplaceExpanded {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.75)
+                    .padding(.horizontal, 12)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.2.squarepath")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.primary.opacity(0.38))
+                        .frame(width: 24, height: 28)
+
+                    FindBarTextField(
+                        placeholder: L10n.t("替换为…", "Replace with…"),
+                        text: $replaceText,
+                        focusToken: replaceFocusToken,
+                        onSubmit: {
+                            if hasMatches { onReplaceCurrent() }
+                        },
+                        onTab: { onFocusFind() },
+                        onCancel: onClose
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 18)
+
+                    HStack(spacing: 5) {
+                        FindBarTextActionButton(
+                            title: L10n.t("替换", "Replace"),
+                            isDisabled: !hasMatches,
+                            action: onReplaceCurrent
+                        )
+                        FindBarTextActionButton(
+                            title: L10n.t("全部", "All"),
+                            isDisabled: !hasMatches,
+                            action: onReplaceAll
+                        )
+                    }
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 10)
+                .frame(height: 38)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .modifier(FindBarGlassSurface(cornerRadius: 20))
     }
 }

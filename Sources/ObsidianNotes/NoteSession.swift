@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 
 enum NoteWindowShortcut {
+    case find                   // ⌘F
     case toggleCommandPalette   // ⌘K
     case toggleNotesList        // ⌘P
     case togglePinWindow        // ⇧⌘P
@@ -165,6 +166,51 @@ final class NoteWindowSession: ObservableObject, Identifiable {
         }
     }
 
+    /// 将当前笔记安全移至系统废纸篓（带原生确认弹窗防误删），并自动切换到下一篇笔记
+    func trashCurrentNote() {
+        guard let current = currentNote else { return }
+        let fileURL = current.fileURL.standardizedFileURL
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.t("删除笔记「\(current.displayTitle)」？", "Delete Note \"\(current.displayTitle)\"?")
+        alert.informativeText = L10n.t(
+            "原 Markdown 文件将被移至系统废纸篓，随时可以从废纸篓恢复。",
+            "The Markdown file will be moved to the Trash and can be restored anytime."
+        )
+        let deleteBtn = alert.addButton(withTitle: L10n.t("移至废纸篓", "Move to Trash"))
+        deleteBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: L10n.t("取消", "Cancel"))
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        syncManager.stopWatching()
+        do {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.trashItem(at: fileURL, resultingItemURL: nil)
+            }
+        } catch {
+            let errAlert = NSAlert()
+            errAlert.alertStyle = .critical
+            errAlert.messageText = L10n.t("移至废纸篓失败", "Failed to Move to Trash")
+            errAlert.informativeText = error.localizedDescription
+            errAlert.runModal()
+            return
+        }
+
+        let store = PinnedNotesStore.shared
+        let removedPath = fileURL.path
+        if let pinned = store.notes.first(where: { $0.fileURL.standardizedFileURL.path == removedPath }) {
+            store.remove(pinned)
+        }
+        backHistory.removeAll { $0.fileURL.standardizedFileURL.path == removedPath }
+        forwardHistory.removeAll { $0.fileURL.standardizedFileURL.path == removedPath }
+
+        let nextNote = store.notes.first(where: { $0.existsOnDisk })
+        selectNote(nextNote, anchor: nil, recordHistory: false)
+    }
+
     @discardableResult
     func navigateBack() -> Bool {
         guard let target = backHistory.popLast() else { return false }
@@ -185,8 +231,12 @@ final class NoteWindowSession: ObservableObject, Identifiable {
         return true
     }
 
-    /// 从日历浮层点击某条笔记或某条任务时，切换到对应笔记并精准滚动定位到该任务行
-    func openFromCalendar(url: URL, targetTask: CalendarTaskItem? = nil) {
+    /// 从日历浮层点击某条笔记、某条任务或某条改动行时，切换到对应笔记并精准滚动定位高亮
+    func openFromCalendar(
+        url: URL,
+        targetTask: CalendarTaskItem? = nil,
+        targetLine: CalendarNoteChangeItem? = nil
+    ) {
         let store = PinnedNotesStore.shared
         let stdURL = url.standardizedFileURL
         let stdPath = stdURL.path
@@ -212,6 +262,11 @@ final class NoteWindowSession: ObservableObject, Identifiable {
                 taskOrdinal: task.taskOrdinal,
                 isCompleted: task.isCompleted,
                 completedDate: task.completedDate
+            )
+        } else if let line = targetLine {
+            editorController.jumpToLine(
+                text: line.text,
+                lineIndex: line.lineIndex
             )
         } else if isSameNote {
             editorController.scrollToTop()
@@ -848,6 +903,7 @@ final class NoteWindowSession: ObservableObject, Identifiable {
         syncManager.rebindURLAfterRename(newURL)
         NoteLinkSearchService.shared.invalidateCache()
         LocalTaskActivityLog.shared.migrateFilePath(from: oldURL, to: newURL)
+        LocalNoteChangeLog.shared.migrateFilePath(from: oldURL, to: newURL)
         let updatedNote = PinnedNotesStore.shared.updateNotePath(from: oldURL, to: newURL)
         currentNote = updatedNote
         editorController.setNoteTitle(updatedNote.displayTitle)
