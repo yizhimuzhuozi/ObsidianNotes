@@ -141,6 +141,41 @@ struct SlashMenuState: Equatable {
     var anchor: EditorAnchorRect = EditorAnchorRect()
 }
 
+/// 持久化每篇笔记的折叠状态（页面大标题 + H1–H3 标题 + 列表项）到原生 UserDefaults，
+/// 彻底避免 WKWebView file:// localStorage 在重启 App / 重启 Mac 后丢失。
+enum NoteFoldStateStore {
+    private static let defaultsKey = "obsidianNotes.foldState.v1"
+
+    static func load(forKey noteKey: String) -> [String: Any]? {
+        let key = noteKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty,
+              let all = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: [String: Any]] else {
+            return nil
+        }
+        return all[key]
+    }
+
+    static func save(_ state: [String: Any], forKey noteKey: String) {
+        let key = noteKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        var all = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: [String: Any]]) ?? [:]
+        let pageFolded = state["pageFolded"] as? Bool ?? false
+        let headings = (state["headings"] as? [String] ?? []).filter { !$0.isEmpty }
+        let lists = (state["lists"] as? [String] ?? []).filter { !$0.isEmpty }
+
+        if !pageFolded && headings.isEmpty && lists.isEmpty {
+            all.removeValue(forKey: key)
+        } else {
+            all[key] = [
+                "pageFolded": pageFolded,
+                "headings": Array(headings.prefix(200)),
+                "lists": Array(lists.prefix(200)),
+            ]
+        }
+        UserDefaults.standard.set(all, forKey: defaultsKey)
+    }
+}
+
 @MainActor
 final class WebEditorController: ObservableObject {
     @Published var selectionState = EditorSelectionState()
@@ -159,8 +194,9 @@ final class WebEditorController: ObservableObject {
 
     fileprivate weak var webView: WKWebView?
     var currentWebView: WKWebView? { webView }
-    private var pendingMarkdown: (String, String?, NoteAnchor?)?
-    private var lastLoadedContent: (String, String?)?
+    private var pendingMarkdown: (String, String?, NoteAnchor?, String?)?
+    private var lastLoadedContent: (String, String?, String?)?
+    private(set) var currentNoteKey: String = ""
     private var pendingAnchor: NoteAnchor?
     private var pendingFontScale: Double?
     private var lastFontScale: Double = 1.0
@@ -187,19 +223,22 @@ final class WebEditorController: ObservableObject {
     var onEnsureWikiBlockId: ((Int, String, Int) -> Void)?
     var onCleanupOrphanBlockId: ((String, String, String?) -> Void)?
 
-    func loadMarkdown(_ markdown: String, title: String? = nil, anchor: NoteAnchor? = nil) {
+    func loadMarkdown(_ markdown: String, title: String? = nil, anchor: NoteAnchor? = nil, noteKey: String? = nil) {
         dismissAllNativeEditorPopovers()
-        lastLoadedContent = (markdown, title)
+        let resolvedKey = (noteKey?.isEmpty == false ? noteKey! : (title ?? ""))
+        currentNoteKey = resolvedKey
+        lastLoadedContent = (markdown, title, resolvedKey)
         if !isReady || webView == nil {
-            pendingMarkdown = (markdown, title, anchor)
+            pendingMarkdown = (markdown, title, anchor, resolvedKey)
             if let anchor { pendingAnchor = anchor }
             return
         }
         pendingMarkdown = nil
         pendingAnchor = nil
+        let foldState: Any = NoteFoldStateStore.load(forKey: resolvedKey) ?? NSNull()
         callJS(
             function: "window.ObsidianEditor && window.ObsidianEditor.loadMarkdown",
-            args: [markdown, title ?? "", anchor?.kindString ?? "", anchor?.valueString ?? ""]
+            args: [markdown, title ?? "", anchor?.kindString ?? "", anchor?.valueString ?? "", foldState]
         )
     }
 
@@ -271,7 +310,7 @@ final class WebEditorController: ObservableObject {
 
     func setNoteTitle(_ title: String) {
         if let existing = lastLoadedContent {
-            lastLoadedContent = (existing.0, title)
+            lastLoadedContent = (existing.0, title, existing.2)
         }
         guard isReady else { return }
         callJS(function: "window.ObsidianEditor && window.ObsidianEditor.setNoteTitle", args: [title])
@@ -279,7 +318,7 @@ final class WebEditorController: ObservableObject {
 
     func notifyRenameResult(success: Bool, title: String, errorMessage: String?) {
         if success, let existing = lastLoadedContent {
-            lastLoadedContent = (existing.0, title)
+            lastLoadedContent = (existing.0, title, existing.2)
         }
         guard isReady else { return }
         callJS(
@@ -590,11 +629,11 @@ final class WebEditorController: ObservableObject {
             pendingMarkdown = nil
             let anchor = pending.2 ?? pendingAnchor
             pendingAnchor = nil
-            loadMarkdown(pending.0, title: pending.1, anchor: anchor)
+            loadMarkdown(pending.0, title: pending.1, anchor: anchor, noteKey: pending.3)
         } else if let content = lastLoadedContent {
             let anchor = pendingAnchor
             pendingAnchor = nil
-            loadMarkdown(content.0, title: content.1, anchor: anchor)
+            loadMarkdown(content.0, title: content.1, anchor: anchor, noteKey: content.2)
         } else if let anchor = pendingAnchor {
             pendingAnchor = nil
             scrollToAnchor(anchor)
@@ -1103,6 +1142,10 @@ struct WebEditorView: NSViewRepresentable {
                         )
                     } else if self.controller.slashMenu.visible {
                         self.controller.slashMenu.visible = false
+                    }
+                case "foldStateChanged":
+                    if let foldState = body["foldState"] as? [String: Any] {
+                        NoteFoldStateStore.save(foldState, forKey: self.controller.currentNoteKey)
                     }
                 case "findStateChanged":
                     let total = body["total"] as? Int ?? 0

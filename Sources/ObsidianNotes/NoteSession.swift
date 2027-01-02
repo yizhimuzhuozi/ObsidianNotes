@@ -130,7 +130,11 @@ final class NoteWindowSession: ObservableObject, Identifiable {
 
         syncManager.onExternalContentReload = { [weak self] updatedBody in
             guard let self else { return }
-            self.editorController.loadMarkdown(updatedBody, title: self.currentNote?.displayTitle)
+            self.editorController.loadMarkdown(
+                updatedBody,
+                title: self.currentNote?.displayTitle,
+                noteKey: self.currentNote?.fileURL.standardizedFileURL.path
+            )
         }
 
         editorController.setFontScale(PinnedNotesStore.shared.fontScale.factor)
@@ -159,10 +163,15 @@ final class NoteWindowSession: ObservableObject, Identifiable {
             PinnedNotesStore.shared.lastSelectedNoteID = note.id
             PinnedNotesStore.shared.lastSelectedNotePath = note.fileURL.standardizedFileURL.path
             let body = syncManager.open(url: note.fileURL)
-            editorController.loadMarkdown(body, title: note.displayTitle, anchor: anchor)
+            editorController.loadMarkdown(
+                body,
+                title: note.displayTitle,
+                anchor: anchor,
+                noteKey: note.fileURL.standardizedFileURL.path
+            )
         } else {
             syncManager.stopWatching()
-            editorController.loadMarkdown("", title: nil, anchor: nil)
+            editorController.loadMarkdown("", title: nil, anchor: nil, noteKey: nil)
         }
     }
 

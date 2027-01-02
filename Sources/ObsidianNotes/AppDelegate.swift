@@ -99,7 +99,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let previewURL = URL(fileURLWithPath: CommandLine.arguments[pIdx + 1])
                     let raw = (try? String(contentsOf: previewURL, encoding: .utf8)) ?? ""
                     ctrl.session.currentNote = PinnedNote(url: previewURL)
-                    ctrl.session.editorController.loadMarkdown(raw, title: previewURL.deletingPathExtension().lastPathComponent)
+                    ctrl.session.editorController.loadMarkdown(
+                        raw,
+                        title: previewURL.deletingPathExtension().lastPathComponent,
+                        noteKey: previewURL.standardizedFileURL.path
+                    )
                 }
             }
             runDebugSnapshots(in: dir)

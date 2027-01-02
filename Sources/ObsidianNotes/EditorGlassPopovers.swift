@@ -1010,6 +1010,11 @@ struct LinkGlassPopoverLayer: View {
                     Image(systemName: "trash")
                         .font(.system(size: 11.5, weight: .medium))
                 }
+            } else if state.kind == "image" {
+                imageAlignButton(key: "left", label: L10n.t("左对齐", "Left"), activeMode: state.activeMode)
+                imageAlignButton(key: "center", label: L10n.t("居中", "Center"), activeMode: state.activeMode)
+                imageAlignButton(key: "right", label: L10n.t("右对齐", "Right"), activeMode: state.activeMode)
+                imageAlignButton(key: "full", label: L10n.t("铺满", "Full"), activeMode: state.activeMode)
             } else {
                 if state.isFromPaste {
                     Text(L10n.t("显示为", "Paste as"))
@@ -1055,6 +1060,20 @@ struct LinkGlassPopoverLayer: View {
             horizontalPadding: 10,
             verticalPadding: 5,
             action: { onAction("convertMode", key) }
+        ) {
+            Text(label)
+                .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.84))
+        }
+    }
+
+    private func imageAlignButton(key: String, label: String, activeMode: String) -> some View {
+        let isActive = activeMode == key
+        return GlassHoverCapsuleButton(
+            isActive: isActive,
+            horizontalPadding: 10,
+            verticalPadding: 5,
+            action: { onAction("imageAlign", key) }
         ) {
             Text(label)
                 .font(.system(size: 12, weight: isActive ? .semibold : .medium))

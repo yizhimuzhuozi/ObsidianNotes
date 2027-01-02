@@ -433,9 +433,15 @@ export function resolveImageDisplaySrc(rawSrc) {
 }
 
 /**
- * 2. Raycast 同款可拖拽缩放 + 双击快速查看图片节点
+ * 2. Raycast/Notion 风格图片节点：窗口自适应百分比缩放 + 对齐布局浮条 + 双击快速查看 + Tab/Shift-Tab 列表嵌套
  */
-export function createRaycastImage(onQuickLook) {
+export function createRaycastImage(optionsOrQuickLook) {
+  const opts =
+    typeof optionsOrQuickLook === 'function'
+      ? { onQuickLook: optionsOrQuickLook }
+      : (optionsOrQuickLook || {})
+  const { onQuickLook, onHoverNode } = opts
+
   return Image.extend({
     addAttributes() {
       return {
@@ -445,6 +451,82 @@ export function createRaycastImage(onQuickLook) {
           parseHTML: (el) => el.getAttribute('data-width') || el.style.width || null,
           renderHTML: (attrs) => (attrs.width ? { 'data-width': attrs.width } : {}),
         },
+        pxWidth: {
+          default: null,
+          parseHTML: (el) => el.getAttribute('data-px-width') || null,
+          renderHTML: (attrs) => (attrs.pxWidth ? { 'data-px-width': String(attrs.pxWidth) } : {}),
+        },
+        align: {
+          default: null,
+          parseHTML: (el) => el.getAttribute('data-align') || null,
+          renderHTML: (attrs) => (attrs.align ? { 'data-align': attrs.align } : {}),
+        },
+      }
+    },
+
+    addKeyboardShortcuts() {
+      return {
+        Tab: () => {
+          const { state } = this.editor
+          const { selection, doc } = state
+          if (!selection.node || selection.node.type.name !== 'image') return false
+          const pos = selection.from
+          const $pos = doc.resolve(pos)
+          // 顶层图片紧跟在列表后面：缩进成为上一列表最后一个列表项的子级
+          if ($pos.depth === 0 && $pos.index(0) > 0) {
+            const prevIndex = $pos.index(0) - 1
+            const prevNode = doc.child(prevIndex)
+            if (prevNode && LIST_CONTAINER_TYPES.has(prevNode.type.name) && prevNode.childCount > 0) {
+              const lastItem = prevNode.lastChild
+              const listEndPos = pos
+              const lastItemEndPos = listEndPos - 1
+              const insertAt = lastItemEndPos - 1
+              const imageNode = selection.node
+              const tr = state.tr
+              tr.delete(pos, pos + imageNode.nodeSize)
+              tr.insert(insertAt, imageNode)
+              tr.setMeta('preserveScroll', true)
+              this.editor.view.dispatch(tr)
+              return true
+            }
+          }
+          return false
+        },
+        'Shift-Tab': () => {
+          const { state } = this.editor
+          const { selection, doc } = state
+          if (!selection.node || selection.node.type.name !== 'image') return false
+          const pos = selection.from
+          const $pos = doc.resolve(pos)
+          // 列表项内的图片：移出到所在顶层列表之后（或在中间时拆分列表）
+          let listItemDepth = -1
+          for (let d = $pos.depth; d >= 1; d--) {
+            const n = $pos.node(d)
+            if (n.type.name === 'listItem' || n.type.name === 'taskItem') {
+              listItemDepth = d
+              break
+            }
+          }
+          if (listItemDepth < 1) return false
+          const topListPos = $pos.before(1)
+          const topList = $pos.node(1)
+          if (!topList || !LIST_CONTAINER_TYPES.has(topList.type.name)) return false
+          const imageNode = selection.node
+          const itemPos = $pos.before(listItemDepth)
+          const itemNode = $pos.node(listItemDepth)
+          const tr = state.tr
+          tr.setMeta('preserveScroll', true)
+          return insertTopLevelNodesNearListItem(
+            this.editor.view,
+            tr,
+            [imageNode],
+            pos,
+            pos + imageNode.nodeSize,
+            itemPos,
+            itemNode,
+            'after'
+          )
+        },
       }
     },
 
@@ -453,16 +535,10 @@ export function createRaycastImage(onQuickLook) {
         const wrapper = document.createElement('figure')
         wrapper.className = 'raycast-image-wrapper'
         wrapper.contentEditable = 'false'
-
-        const hint = document.createElement('div')
-        hint.className = 'raycast-image-hint'
-        hint.textContent = tEditor('双击以快速查看', 'Double-click for Quick Look')
+        wrapper.__pmGetPos = getPos
 
         const box = document.createElement('div')
         box.className = 'raycast-image-box'
-        if (node.attrs.width) {
-          box.style.width = node.attrs.width
-        }
 
         const img = document.createElement('img')
         img.src = resolveImageDisplaySrc(node.attrs.src)
@@ -477,8 +553,58 @@ export function createRaycastImage(onQuickLook) {
         box.appendChild(img)
         box.appendChild(leftHandle)
         box.appendChild(rightHandle)
-        wrapper.appendChild(hint)
         wrapper.appendChild(box)
+
+        let currentNode = node
+
+        const isInsideListItem = () => Boolean(wrapper.closest('li'))
+
+        const getEffectiveAlign = (targetNode) => {
+          const explicit = targetNode.attrs.align
+          if (explicit === 'left' || explicit === 'center' || explicit === 'right' || explicit === 'full') {
+            return explicit
+          }
+          if (!targetNode.attrs.width) {
+            return 'full'
+          }
+          return isInsideListItem() ? 'left' : 'center'
+        }
+
+        const applyLayoutAttrs = (targetNode) => {
+          const align = targetNode.attrs.align || ''
+          if (align) {
+            wrapper.setAttribute('data-align', align)
+          } else {
+            wrapper.removeAttribute('data-align')
+          }
+
+          if (align === 'full') {
+            box.style.width = '100%'
+          } else if (targetNode.attrs.width) {
+            box.style.width = targetNode.attrs.width
+          } else {
+            box.style.removeProperty('width')
+          }
+        }
+
+        applyLayoutAttrs(node)
+
+        const notifyHoverPopover = () => {
+          if (typeof onHoverNode !== 'function') return
+          if (wrapper.classList.contains('is-resizing')) return
+          const pos = typeof getPos === 'function' ? getPos() : null
+          if (typeof pos !== 'number') return
+          onHoverNode({
+            mode: 'image',
+            align: getEffectiveAlign(currentNode),
+            pos,
+            element: box,
+          })
+        }
+
+        box.addEventListener('mouseenter', () => {
+          notifyHoverPopover()
+        })
 
         // 双击快速查看（调用 macOS Quick Look）
         box.addEventListener('dblclick', (e) => {
@@ -498,9 +624,7 @@ export function createRaycastImage(onQuickLook) {
           }
         })
 
-        let currentNode = node
-
-        // 左右手柄平滑拖拽调整宽度
+        // 左右手柄平滑拖拽调整宽度：始终保存相对容器的百分比宽度，确保窗口缩放时等比自适应
         function setupDrag(handle, direction) {
           handle.addEventListener('mousedown', (e) => {
             e.preventDefault()
@@ -508,27 +632,41 @@ export function createRaycastImage(onQuickLook) {
             const startX = e.clientX
             const startWidth = box.getBoundingClientRect().width
             const maxWidth = wrapper.getBoundingClientRect().width || 380
+            const effectiveAlign = getEffectiveAlign(currentNode)
+            const multiplier = effectiveAlign === 'center' ? 2 : 1
             wrapper.classList.add('is-resizing')
 
+            let latestPct = Math.max(15, Math.min(100, Math.round((startWidth / maxWidth) * 100)))
+            let latestPx = Math.round(startWidth)
+
             const onMouseMove = (moveEvent) => {
-              const delta = (moveEvent.clientX - startX) * direction * 2
-              const nextWidth = Math.max(110, Math.min(maxWidth, startWidth + delta))
-              box.style.width = `${Math.round(nextWidth)}px`
+              const delta = (moveEvent.clientX - startX) * direction * multiplier
+              const nextWidth = Math.max(Math.min(110, maxWidth), Math.min(maxWidth, startWidth + delta))
+              latestPx = Math.round(nextWidth)
+              latestPct = Math.max(15, Math.min(100, Math.round((nextWidth / maxWidth) * 100)))
+              box.style.width = `${latestPct}%`
             }
 
             const onMouseUp = () => {
               document.removeEventListener('mousemove', onMouseMove)
               document.removeEventListener('mouseup', onMouseUp)
               wrapper.classList.remove('is-resizing')
-              const finalWidth = box.style.width
               const pos = typeof getPos === 'function' ? getPos() : null
-              if (typeof pos === 'number' && finalWidth) {
-                editor.view.dispatch(
-                  editor.view.state.tr.setNodeMarkup(pos, undefined, {
-                    ...currentNode.attrs,
-                    width: finalWidth,
-                  })
-                )
+              if (typeof pos === 'number') {
+                const nextAlign =
+                  latestPct >= 100
+                    ? 'full'
+                    : (!currentNode.attrs.align || currentNode.attrs.align === 'full')
+                      ? (isInsideListItem() ? 'left' : 'center')
+                      : currentNode.attrs.align
+                const tr = editor.view.state.tr.setNodeMarkup(pos, undefined, {
+                  ...currentNode.attrs,
+                  width: latestPct >= 100 ? null : `${latestPct}%`,
+                  pxWidth: latestPct >= 100 ? null : String(latestPx),
+                  align: nextAlign,
+                })
+                tr.setMeta('preserveScroll', true)
+                editor.view.dispatch(tr)
               }
             }
 
@@ -550,11 +688,7 @@ export function createRaycastImage(onQuickLook) {
               img.src = nextSrc
             }
             img.alt = updatedNode.attrs.alt || ''
-            if (updatedNode.attrs.width) {
-              box.style.width = updatedNode.attrs.width
-            } else {
-              box.style.removeProperty('width')
-            }
+            applyLayoutAttrs(updatedNode)
             return true
           },
           selectNode() {
@@ -2086,6 +2220,20 @@ function mergeAdjacentTopLevelLists(tr) {
 function resolveDraggableNodeFromDOM(view, dom) {
   if (!view || !dom) return null
   const { doc } = view.state
+
+  // 优先使用原子节点 NodeView 挂载的精确 getPos，避免 posAtDOM 对 contentEditable=false 节点偏移误判成父级 li
+  if (typeof dom.__pmGetPos === 'function') {
+    try {
+      const exactPos = dom.__pmGetPos()
+      if (typeof exactPos === 'number' && exactPos >= 0 && exactPos < doc.content.size) {
+        const exactNode = doc.nodeAt(exactPos)
+        if (exactNode && DRAGGABLE_BLOCK_TYPES.has(exactNode.type.name)) {
+          return { pos: exactPos, node: exactNode }
+        }
+      }
+    } catch {}
+  }
+
   let rawPos
   try {
     rawPos = view.posAtDOM(dom, 0)
@@ -2156,10 +2304,26 @@ function collectVisibleDraggableBlocks(view) {
             results.push({ dom: el, rect, isListItem: true })
           }
         }
-        // 递归扫描 li 内部的嵌套子列表
-        const subLists = el.querySelectorAll(':scope > ul, :scope > ol, :scope > div > ul, :scope > div > ol')
-        for (let j = 0; j < subLists.length; j++) {
-          walk(subLists[j])
+        // 递归扫描 li 内部的直接子级图片与嵌套子列表
+        const subChildren = el.querySelectorAll(
+          ':scope > .raycast-image-wrapper, :scope > div > .raycast-image-wrapper, :scope > ul, :scope > ol, :scope > div > ul, :scope > div > ol'
+        )
+        for (let j = 0; j < subChildren.length; j++) {
+          const sub = subChildren[j]
+          if (!(sub instanceof HTMLElement)) continue
+          const subStyle = window.getComputedStyle(sub)
+          if (subStyle.display === 'none' || subStyle.visibility === 'hidden') continue
+          if (sub.classList.contains('raycast-image-wrapper')) {
+            if (!seenDom.has(sub)) {
+              const subRect = sub.getBoundingClientRect()
+              if (subRect.height > 0) {
+                seenDom.add(sub)
+                results.push({ dom: sub, rect: subRect, isListItem: false })
+              }
+            }
+          } else {
+            walk(sub)
+          }
         }
         continue
       }
@@ -2245,8 +2409,12 @@ function computeHandleAnchorCenterY(dom) {
       return hr.top + hr.height / 2
     }
   }
+  if (dom.classList.contains('raycast-image-wrapper')) {
+    const box = dom.querySelector('.raycast-image-box')
+    const boxRect = box ? box.getBoundingClientRect() : rect
+    return boxRect.height <= 40 ? boxRect.top + boxRect.height / 2 : boxRect.top + 18
+  }
   if (
-    dom.classList.contains('raycast-image-wrapper') ||
     dom.classList.contains('raycast-codeblock') ||
     dom.classList.contains('notion-bookmark-card') ||
     dom.classList.contains('obsidian-table-wrap')
@@ -2341,9 +2509,46 @@ function executeBlockMove(view, sourceInfo, targetInfo) {
     return true
   }
 
-  // 情况 2：源是顶层块（或折叠标题整组）
+  // 情况 2：源是顶层块（或嵌套在列表项内的图片块、或折叠标题整组）
   if (targetIsListItem) {
+    // 拖动图片到列表项下方且处于缩进区：直接嵌套成为该列表项的子级（类似 Notion）
+    if (targetInfo.nestIntoListItem && sourceNode.type.name === 'image') {
+      // 插入位置：紧跟在该列表项第一个段落（及已有子级图片）之后、子列表之前
+      let insertPos = targetPos + 1
+      for (let i = 0; i < targetNode.childCount; i++) {
+        const child = targetNode.child(i)
+        if (LIST_CONTAINER_TYPES.has(child.type.name)) break
+        insertPos += child.nodeSize
+      }
+      if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+      if (insertPos > deleteTo) {
+        tr.insert(insertPos, sourceNodes)
+        tr.delete(deleteFrom, deleteTo)
+      } else {
+        tr.delete(deleteFrom, deleteTo)
+        tr.insert(insertPos, sourceNodes)
+      }
+      mergeAdjacentTopLevelLists(tr)
+      view.dispatch(tr)
+      return true
+    }
     return insertTopLevelNodesNearListItem(view, tr, sourceNodes, deleteFrom, deleteTo, targetPos, targetNode, placement)
+  }
+
+  // 目标是嵌套在列表项内的子级图片，且源也是图片：同级重排
+  if (targetNode.type.name === 'image' && $target.depth >= 2 && sourceNode.type.name === 'image') {
+    const insertPos = placement === 'before' ? targetPos : targetPos + targetNode.nodeSize
+    if (insertPos >= deleteFrom && insertPos <= deleteTo) return false
+    if (insertPos > deleteTo) {
+      tr.insert(insertPos, sourceNodes)
+      tr.delete(deleteFrom, deleteTo)
+    } else {
+      tr.delete(deleteFrom, deleteTo)
+      tr.insert(insertPos, sourceNodes)
+    }
+    mergeAdjacentTopLevelLists(tr)
+    view.dispatch(tr)
+    return true
   }
 
   // 顶层块 -> 顶层块
@@ -2524,8 +2729,13 @@ export const BlockDragHandle = Extension.create({
             const handleHeight = 22
             const top = centerY - vpRect.top + scrollViewport.scrollTop - handleHeight / 2
 
+            const isOrderedListItem =
+              dom.tagName === 'LI' && dom.parentElement?.tagName === 'OL'
+            const anchorLeft = isOrderedListItem
+              ? dom.parentElement.getBoundingClientRect().left
+              : rect.left
             const leftOffset = isFoldableHeading ? 24 : 21
-            const rawLeft = rect.left - vpRect.left - leftOffset
+            const rawLeft = anchorLeft - vpRect.left - leftOffset
             const left = Math.max(1, rawLeft)
 
             handleEl.style.top = `${Math.round(top)}px`
@@ -2565,8 +2775,12 @@ export const BlockDragHandle = Extension.create({
               const edgeY = placement === 'before' ? c.rect.top : c.rect.bottom
               const dist = Math.abs(clientY - edgeY)
 
-              // 如果鼠标刚好在当前块范围内，给予更优先权重（嵌套子项同样精确）
-              const insideBonus = clientY >= c.rect.top && clientY <= c.rect.bottom ? 0.45 : 1
+              // 如果鼠标刚好在当前块范围内，给予更优先权重；列表内子级块（如子级图片）优先于外层 li
+              const isNestedChild = !c.isListItem && Boolean(c.dom.closest('li'))
+              let insideBonus = 1
+              if (clientY >= c.rect.top - 4 && clientY <= c.rect.bottom + 4) {
+                insideBonus = isNestedChild ? 0.22 : 0.45
+              }
               const score = dist * insideBonus
 
               if (score < bestDist) {
@@ -2587,14 +2801,42 @@ export const BlockDragHandle = Extension.create({
               return
             }
 
+            const targetIsListItem =
+              best.node && (best.node.type.name === 'listItem' || best.node.type.name === 'taskItem')
+            const canNestImage =
+              dragState.sourceNode?.type?.name === 'image' &&
+              targetIsListItem &&
+              best.placement === 'after' &&
+              clientX >= best.rect.left + 20
+            best.nestIntoListItem = canNestImage
+
             dragState.target = best
             const vpRect = scrollViewport.getBoundingClientRect()
-            const lineY =
-              (best.placement === 'before' ? best.rect.top - 2 : best.rect.bottom + 2) -
-              vpRect.top +
-              scrollViewport.scrollTop
-            const lineLeft = Math.max(20, best.rect.left - vpRect.left)
-            const lineWidth = Math.max(60, Math.min(vpRect.width - lineLeft - 20, best.rect.width))
+            // 若目标是列表项且准备嵌套为子级，蓝线落在列表项最后一个非子列表内容（段落/图片）的底部并向右缩进
+            let rawLineY = best.placement === 'before' ? best.rect.top - 2 : best.rect.bottom + 2
+            if (canNestImage) {
+              const container = best.dom.querySelector(':scope > div') || best.dom
+              const contentChildren = Array.from(container.children).filter(
+                (el) => el.tagName !== 'UL' && el.tagName !== 'OL' && !el.classList.contains('list-fold-btn')
+              )
+              const lastContent = contentChildren[contentChildren.length - 1]
+              if (lastContent) {
+                const lr = lastContent.getBoundingClientRect()
+                if (lr.height > 0) rawLineY = lr.bottom + 2
+              }
+            }
+            const lineY = rawLineY - vpRect.top + scrollViewport.scrollTop
+            const indentShift = canNestImage ? 24 : 0
+            const bestIsOrderedListItem =
+              best.dom.tagName === 'LI' && best.dom.parentElement?.tagName === 'OL'
+            const bestAnchorLeft = bestIsOrderedListItem
+              ? best.dom.parentElement.getBoundingClientRect().left
+              : best.rect.left
+            const bestAnchorWidth = bestIsOrderedListItem
+              ? best.rect.right - bestAnchorLeft
+              : best.rect.width
+            const lineLeft = Math.max(20, bestAnchorLeft - vpRect.left + indentShift)
+            const lineWidth = Math.max(60, Math.min(vpRect.width - lineLeft - 20, bestAnchorWidth - indentShift))
 
             indicatorEl.style.top = `${Math.round(lineY)}px`
             indicatorEl.style.left = `${Math.round(lineLeft)}px`
@@ -3050,13 +3292,24 @@ function buildFoldableListDecorations(doc, foldedSet, collapsingSet, expandingSe
   return DecorationSet.create(doc, decorations)
 }
 
-export function setFoldableListNoteKey(editor, noteKey) {
+export function setFoldableListNoteKey(editor, noteKey, initialKeys = null) {
   if (!editor || editor.isDestroyed) return
   const tr = editor.state.tr
-  tr.setMeta(foldableListPluginKey, { type: 'loadNote', noteKey: String(noteKey || '') })
+  tr.setMeta(foldableListPluginKey, {
+    type: 'loadNote',
+    noteKey: String(noteKey || ''),
+    initialKeys: Array.isArray(initialKeys) ? initialKeys : null,
+  })
   tr.setMeta('listFoldOnly', true)
   tr.setMeta('preserveScroll', true)
   editor.view.dispatch(tr)
+}
+
+export function getFoldedListKeys(editor) {
+  if (!editor || editor.isDestroyed) return []
+  const pluginState = foldableListPluginKey.getState(editor.state)
+  if (!pluginState || !pluginState.foldedSet) return []
+  return Array.from(pluginState.foldedSet).slice(0, 200)
 }
 
 export function unfoldListItemsContainingPos(editor, targetPos) {
@@ -3115,7 +3368,11 @@ export const FoldableList = Extension.create({
 
             if (meta?.type === 'loadNote') {
               noteKey = meta.noteKey || ''
-              foldedSet = readFoldedSetForNote(noteKey)
+              if (Array.isArray(meta.initialKeys)) {
+                foldedSet = new Set(meta.initialKeys.filter((k) => typeof k === 'string' && k.length > 0))
+              } else {
+                foldedSet = readFoldedSetForNote(noteKey)
+              }
               collapsingSet = new Set()
               expandingSet = new Set()
               changed = true

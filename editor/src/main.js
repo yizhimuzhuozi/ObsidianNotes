@@ -27,6 +27,7 @@ import {
   ObsidianTaskItem,
   FoldableList,
   setFoldableListNoteKey,
+  getFoldedListKeys,
   unfoldListItemsContainingPos,
   animatePageFadeFold,
   cancelFoldAnimationFor,
@@ -110,8 +111,9 @@ function getSelectionState(editor) {
   }
 }
 
-const RaycastImage = createRaycastImage((rawSrc) => {
-  postToSwift({ type: 'quickLookImage', src: rawSrc })
+const RaycastImage = createRaycastImage({
+  onQuickLook: (rawSrc) => postToSwift({ type: 'quickLookImage', src: rawSrc }),
+  onHoverNode: (info) => scheduleShowLinkPopover(info, false),
 })
 
 const RaycastCodeBlock = createRaycastCodeBlock((text) => {
@@ -643,11 +645,18 @@ const editor = new Editor({
     }
     requestAnimationFrame(updateScrollEdgeFades)
   },
-  onTransaction({ editor }) {
+  onTransaction({ editor, transaction }) {
     postToSwift({ type: 'selectionState', state: getSelectionState(editor) })
     const findState = searchHighlightKey.getState(editor.state)
     if (findState) {
       notifySwiftFindState(findState)
+    }
+    if (
+      !isLoadingExternal &&
+      !window.__obsidianExternalLoading &&
+      (transaction?.getMeta('headingFoldOnly') || transaction?.getMeta('listFoldOnly'))
+    ) {
+      scheduleEmitFoldStateToSwift()
     }
   },
   editorProps: {
@@ -1615,11 +1624,18 @@ function showLinkPopoverImmediate(ctx, isFromPaste) {
   if (!resolved || !resolved.rect) return
 
   linkPopoverSessionToken += 1
+  const kind =
+    ctx.mode === 'wikilink'
+      ? 'wikilink'
+      : ctx.mode === 'image'
+        ? 'image'
+        : 'external'
+  const activeMode = ctx.mode === 'image' ? (ctx.align || 'center') : (ctx.mode || 'url')
   postToSwift({
     type: 'linkPopover',
     visible: true,
-    kind: ctx.mode === 'wikilink' ? 'wikilink' : 'external',
-    activeMode: ctx.mode || 'url',
+    kind,
+    activeMode,
     isFromPaste: Boolean(isFromPaste),
     anchor: serializeAnchorRect(resolved.rect),
     preferBelow: Boolean(resolved.preferBelow),
@@ -2166,7 +2182,7 @@ editorRootEl?.addEventListener('mouseout', (e) => {
       scheduleHideCommentPopover(240)
     }
   }
-  const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card, .obsidian-wiki-link')
+  const interactive = el?.closest?.('a, .notion-link-mention, .notion-bookmark-card, .obsidian-wiki-link, .raycast-image-box')
   if (!interactive) return
   const related = e.relatedTarget
   if (related instanceof Element && interactive.contains(related)) {
@@ -4524,10 +4540,85 @@ editorRootEl?.addEventListener('click', (e) => {
   }
 }, true)
 
-function setPageFolded(folded, animate = false) {
+function collectFoldedHeadingKeys(doc) {
+  if (!doc) return []
+  const keys = []
+  const seenCounts = new Map()
+  for (let i = 0; i < doc.childCount; i++) {
+    const child = doc.child(i)
+    if (child.type.name !== 'heading') continue
+    const lvl = child.attrs.level || 1
+    if (lvl > 3) continue
+    const rawTitle = (child.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120)
+    const countKey = `${lvl}:${rawTitle}`
+    const occ = seenCounts.get(countKey) || 0
+    seenCounts.set(countKey, occ + 1)
+    if (child.attrs.folded) {
+      keys.push(`${countKey}::${occ}`)
+    }
+  }
+  return keys.slice(0, 200)
+}
+
+function applyFoldedHeadingKeys(ed, keys) {
+  if (!ed || ed.isDestroyed || !Array.isArray(keys) || keys.length === 0) return
+  const keySet = new Set(keys.filter((k) => typeof k === 'string' && k.length > 0))
+  if (keySet.size === 0) return
+  const { doc } = ed.state
+  const seenCounts = new Map()
+  const positionsToFold = []
+  let offset = 0
+  for (let i = 0; i < doc.childCount; i++) {
+    const child = doc.child(i)
+    const pos = offset
+    offset += child.nodeSize
+    if (child.type.name !== 'heading') continue
+    const lvl = child.attrs.level || 1
+    if (lvl > 3) continue
+    const rawTitle = (child.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120)
+    const countKey = `${lvl}:${rawTitle}`
+    const occ = seenCounts.get(countKey) || 0
+    seenCounts.set(countKey, occ + 1)
+    if (keySet.has(`${countKey}::${occ}`) && !child.attrs.folded) {
+      positionsToFold.push({ pos, attrs: child.attrs })
+    }
+  }
+  if (positionsToFold.length === 0) return
+  const tr = ed.state.tr
+  for (const item of positionsToFold) {
+    tr.setNodeMarkup(item.pos, undefined, { ...item.attrs, folded: true })
+  }
+  tr.setMeta('headingFoldOnly', true)
+  tr.setMeta('preserveScroll', true)
+  ed.view.dispatch(tr)
+}
+
+let foldStateEmitTimer = null
+function emitFoldStateToSwiftNow() {
+  if (isLoadingExternal || window.__obsidianExternalLoading || !editor || editor.isDestroyed) return
+  postToSwift({
+    type: 'foldStateChanged',
+    foldState: {
+      pageFolded: Boolean(isPageFolded),
+      headings: collectFoldedHeadingKeys(editor.state.doc),
+      lists: getFoldedListKeys(editor),
+    },
+  })
+}
+
+function scheduleEmitFoldStateToSwift() {
+  clearTimeout(foldStateEmitTimer)
+  foldStateEmitTimer = setTimeout(() => {
+    foldStateEmitTimer = null
+    emitFoldStateToSwiftNow()
+  }, 80)
+}
+
+function setPageFolded(folded, animate = false, silent = false) {
   const nextFolded = Boolean(folded)
   if (!headerRowEl || !editorRootEl) {
     isPageFolded = nextFolded
+    if (!silent) scheduleEmitFoldStateToSwift()
     return
   }
 
@@ -4535,6 +4626,9 @@ function setPageFolded(folded, animate = false) {
   const wasFolded = isPageFolded
   isPageFolded = nextFolded
   headerRowEl.classList.toggle('is-folded', isPageFolded)
+  if (!silent && wasFolded !== isPageFolded) {
+    scheduleEmitFoldStateToSwift()
+  }
 
   if (!animate || wasFolded === isPageFolded) {
     editorRootEl.classList.remove('page-unfolding')
@@ -5078,11 +5172,12 @@ function performJumpToLine(payload) {
 }
 
 window.ObsidianEditor = {
-  loadMarkdown(markdown, noteTitle, anchorKind, anchorValue) {
+  loadMarkdown(markdown, noteTitle, anchorKind, anchorValue, foldState) {
     hideDoneDateTooltip(true)
     isLoadingExternal = true
     window.__obsidianExternalLoading = true
     clearTimeout(saveTimer)
+    clearTimeout(foldStateEmitTimer)
     cancelAnimationFrame(loadMarkdownScrollRAF)
     loadMarkdownScrollRAF = null
     pendingCalendarJump = null
@@ -5100,8 +5195,15 @@ window.ObsidianEditor = {
       const html = markdownToHtml(markdown || '')
       editorRootEl?.classList.add('note-entering')
       editor.commands.setContent(html, false)
-      setFoldableListNoteKey(editor, currentNoteTitle)
-      syncHeaderTitleFromDoc(editor.state.doc, true)
+      const persisted = foldState && typeof foldState === 'object' ? foldState : null
+      const persistedLists = Array.isArray(persisted?.lists) ? persisted.lists : null
+      setFoldableListNoteKey(editor, currentNoteTitle, persistedLists)
+      if (Array.isArray(persisted?.headings) && persisted.headings.length > 0) {
+        applyFoldedHeadingKeys(editor, persisted.headings)
+      }
+      syncHeaderTitleFromDoc(editor.state.doc, false)
+      const shouldFoldPage = Boolean(persisted?.pageFolded) && !headerRowEl?.classList.contains('hidden')
+      setPageFolded(shouldFoldPage, false, true)
       // 若文档最末尾是书签卡片或图片，静默补一个空段，避免末尾点击出现横线光标
       if (editor.state.doc.lastChild && editor.state.doc.lastChild.type.name === 'linkBookmark') {
         const endTr = editor.state.tr.insert(editor.state.doc.content.size, editor.schema.nodes.paragraph.create())
@@ -5474,9 +5576,6 @@ window.ObsidianEditor = {
     if (headerFoldBtnEl) {
       headerFoldBtnEl.title = tEditor('折叠 / 展开全部内容', 'Collapse / expand all content')
     }
-    document.querySelectorAll('.raycast-image-hint').forEach((el) => {
-      el.textContent = tEditor('双击以快速查看', 'Double-click for Quick Look')
-    })
     document.querySelectorAll('.heading-fold-btn').forEach((el) => {
       if (el !== headerFoldBtnEl) {
         el.title = tEditor('折叠 / 展开标题内容', 'Collapse / expand section')
@@ -5536,6 +5635,46 @@ window.ObsidianEditor = {
       case 'convertMode':
         convertLinkMode(ctx, String(value || 'url'))
         break
+      case 'imageAlign': {
+        const nextAlign = String(value || 'center')
+        const pos = typeof ctx.pos === 'number' ? ctx.pos : null
+        if (pos !== null) {
+          const { state } = editor
+          const node = state.doc.nodeAt(pos)
+          if (node && node.type.name === 'image') {
+            const nextAttrs = { ...node.attrs, align: nextAlign }
+            if (nextAlign === 'full') {
+              nextAttrs.width = null
+              nextAttrs.pxWidth = null
+            } else if (!node.attrs.width) {
+              nextAttrs.width = '72%'
+            }
+            const tr = state.tr.setNodeMarkup(pos, undefined, nextAttrs)
+            tr.setMeta('preserveScroll', true)
+            editor.view.dispatch(tr)
+            ctx.align = nextAlign
+            requestAnimationFrame(() => {
+              if (activePopoverCtx === ctx && ctx.element?.isConnected) {
+                const nextRect = ctx.element.getBoundingClientRect()
+                linkPopoverSessionToken += 1
+                postToSwift({
+                  type: 'linkPopover',
+                  visible: true,
+                  kind: 'image',
+                  activeMode: nextAlign,
+                  isFromPaste: false,
+                  anchor: serializeAnchorRect(nextRect),
+                  preferBelow: false,
+                  sessionToken: linkPopoverSessionToken,
+                })
+              }
+            })
+            break
+          }
+        }
+        hideLinkPopover()
+        break
+      }
       case 'linkStartRename':
         renderRenameInputInPopover(ctx)
         break
@@ -5865,7 +6004,34 @@ window.ObsidianEditor = {
         break
       case 'image':
         if (value) {
-          chain.setImage({ src: String(value) }).run()
+          const src = String(value)
+          const { state } = editor
+          const { $from } = state.selection
+          let listItemDepth = -1
+          for (let d = $from.depth; d >= 1; d--) {
+            const n = $from.node(d)
+            if (n.type.name === 'listItem' || n.type.name === 'taskItem') {
+              listItemDepth = d
+              break
+            }
+          }
+          const imageType = state.schema.nodes.image
+          if (listItemDepth >= 1 && imageType) {
+            // 在任务/无序/有序列表项内插入图片：直接成为该列表项的子级块，不拆散列表
+            const childIndex = $from.index(listItemDepth)
+            const listItemStart = $from.start(listItemDepth)
+            const listItemNode = $from.node(listItemDepth)
+            let insertPos = listItemStart
+            for (let i = 0; i <= childIndex && i < listItemNode.childCount; i++) {
+              insertPos += listItemNode.child(i).nodeSize
+            }
+            const imgNode = imageType.create({ src })
+            const tr = state.tr.insert(insertPos, imgNode)
+            editor.view.dispatch(tr)
+            editor.commands.focus()
+          } else {
+            chain.setImage({ src }).run()
+          }
         }
         break
       case 'hr':

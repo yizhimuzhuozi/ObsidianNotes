@@ -410,20 +410,57 @@ const mdParser = new MarkdownIt({
   .use(lineCommentsPlugin)
   .use(blockIdPlugin)
 
-// 自定义图片渲染：支持 Obsidian 宽度语法 `![alt|280](src)` -> `<img src="..." data-width="280px">`
+// 自定义图片渲染：支持 Obsidian 宽度语法 `![alt|280](src)` 与扩展布局/自适应宽度 title（如 `"left w:58%"`）
 const defaultImageRenderer = mdParser.renderer.rules.image
 mdParser.renderer.rules.image = (tokens, idx, options, env, self) => {
   const token = tokens[idx]
   const alt = token.content || ''
+  let pxWidth = null
   const widthMatch = alt.match(/^(.*?)\|(\d+)$/)
   if (widthMatch) {
-    token.attrSet('data-width', `${widthMatch[2]}px`)
+    pxWidth = widthMatch[2]
+    token.attrSet('data-px-width', pxWidth)
     token.content = widthMatch[1]
     if (token.children) {
       token.children.forEach((c) => {
         if (c.type === 'text') c.content = widthMatch[1]
       })
     }
+  }
+
+  let pctWidth = null
+  let align = null
+  const rawTitle = (token.attrGet('title') || '').trim()
+  if (rawTitle) {
+    const parts = rawTitle.split(/\s+/)
+    const remaining = []
+    for (const part of parts) {
+      const lower = part.toLowerCase()
+      if (!align && (lower === 'left' || lower === 'center' || lower === 'right' || lower === 'full')) {
+        align = lower
+        continue
+      }
+      const pctMatch = part.match(/^w:(\d+(?:\.\d+)?)%$/i)
+      if (!pctWidth && pctMatch) {
+        pctWidth = `${pctMatch[1]}%`
+        continue
+      }
+      remaining.push(part)
+    }
+    if (remaining.length > 0) {
+      token.attrSet('title', remaining.join(' '))
+    } else if (token.attrs) {
+      token.attrs = token.attrs.filter(([k]) => k !== 'title')
+    }
+  }
+
+  if (align) {
+    token.attrSet('data-align', align)
+  }
+  if (pctWidth) {
+    token.attrSet('data-width', pctWidth)
+  } else if (pxWidth && align !== 'full') {
+    token.attrSet('data-width', `${pxWidth}px`)
   }
   return defaultImageRenderer ? defaultImageRenderer(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options)
 }
@@ -446,7 +483,13 @@ export function markdownToHtml(markdown) {
     }
     return `![${alt}](${trimmed.replace(/ /g, '%20')})`
   })
-  return mdParser.render(normalized)
+  const html = mdParser.render(normalized)
+  // 1. 剥离独占一段的图片外层 <p>...</p>，避免 ProseMirror 解析块级 Image 时在上方凭空生成幽灵空段落
+  // 2. 清理列表项内紧贴图片的软换行 <br>，保证无空行缩进图片也能无损解析为列表子块
+  return html
+    .replace(/<p>\s*(<img\b[^>]*>)\s*<\/p>/g, '$1')
+    .replace(/<br\s*\/?>\s*(?=<img\b)/g, '')
+    .replace(/(<img\b[^>]*>)\s*<br\s*\/?>/g, '$1')
 }
 
 /**
@@ -468,8 +511,38 @@ function serializeImage(node) {
   const rawAlt = (node.attrs.alt || '').replace(/\|\d+$/, '')
   const rawSrc = node.attrs.src || ''
   const src = rawSrc.includes(' ') ? rawSrc.replace(/ /g, '%20') : rawSrc
-  const widthMatch = String(node.attrs.width || '').match(/^(\d+)/)
-  const altWithWidth = widthMatch ? `${rawAlt}|${widthMatch[1]}` : rawAlt
+  const align = node.attrs.align || null
+  const widthStr = String(node.attrs.width || '').trim()
+  const pxAttr = node.attrs.pxWidth ? String(node.attrs.pxWidth).replace(/[^\d]/g, '') : ''
+
+  let altPx = ''
+  let pctToken = ''
+  if (align !== 'full') {
+    const pctMatch = widthStr.match(/^(\d+(?:\.\d+)?)%$/)
+    if (pctMatch) {
+      pctToken = `w:${pctMatch[1]}%`
+      if (pxAttr) altPx = pxAttr
+    } else {
+      const pxMatch = widthStr.match(/^(\d+)/)
+      if (pxMatch) altPx = pxMatch[1]
+    }
+  }
+
+  const altWithWidth = altPx ? `${rawAlt}|${altPx}` : rawAlt
+  const titleTokens = []
+  if (align && (align === 'left' || align === 'center' || align === 'right' || align === 'full')) {
+    titleTokens.push(align)
+  }
+  if (pctToken) {
+    titleTokens.push(pctToken)
+  }
+  const cleanTitle = String(node.attrs.title || '').trim()
+  if (cleanTitle) {
+    titleTokens.push(cleanTitle.replace(/"/g, '\\"'))
+  }
+  if (titleTokens.length > 0) {
+    return `![${altWithWidth}](${src} "${titleTokens.join(' ')}")`
+  }
   return `![${altWithWidth}](${src})`
 }
 
@@ -572,6 +645,7 @@ function serializeTextBlockWithId(node) {
 }
 
 function serializeBlock(node, indent) {
+  const indentStr = typeof indent === 'string' ? indent : '  '.repeat(indent || 0)
   switch (node.type.name) {
     case 'heading': {
       const level = node.attrs.level || 1
@@ -587,7 +661,7 @@ function serializeBlock(node, indent) {
     }
     case 'blockquote': {
       const inner = []
-      node.forEach((child) => inner.push(serializeBlock(child, 0)))
+      node.forEach((child) => inner.push(serializeBlock(child, '')))
       return inner
         .join('\n\n')
         .split('\n')
@@ -620,14 +694,14 @@ function serializeBlock(node, indent) {
       node.forEach((item) => {
         const status = item.attrs.status || (item.attrs.checked ? 'done' : 'todo')
         const marker = markerByStatus[status] || (item.attrs.checked ? '- [x] ' : '- [ ] ')
-        lines.push(serializeListItem(item, indent, marker))
+        lines.push(serializeListItem(item, indentStr, marker))
       })
       return lines.join('\n')
     }
     case 'bulletList': {
       const lines = []
       node.forEach((item) => {
-        lines.push(serializeListItem(item, indent, '- '))
+        lines.push(serializeListItem(item, indentStr, '- '))
       })
       return lines.join('\n')
     }
@@ -635,7 +709,7 @@ function serializeBlock(node, indent) {
       const lines = []
       let num = node.attrs.start || 1
       node.forEach((item) => {
-        lines.push(serializeListItem(item, indent, `${num}. `))
+        lines.push(serializeListItem(item, indentStr, `${num}. `))
         num += 1
       })
       return lines.join('\n')
@@ -646,7 +720,11 @@ function serializeBlock(node, indent) {
 }
 
 function serializeListItem(item, indent, marker) {
-  const pad = '  '.repeat(indent)
+  const pad = typeof indent === 'string' ? indent : '  '.repeat(indent || 0)
+  // CommonMark 规范：有序列表 `1. ` / `10. ` 子块必须至少缩进 marker.length 空格（3/4 空格），
+  // 无序列表 `- ` 与任务列表 `- [ ] ` 的列表标记本身是 `- `（2 空格）
+  const contentIndentLen = /^\d+\.\s+$/.test(marker) ? marker.length : 2
+  const childPad = `${pad}${' '.repeat(contentIndentLen)}`
   const parts = []
   let firstLine = true
 
@@ -657,7 +735,7 @@ function serializeListItem(item, indent, marker) {
         parts.push(`${pad}${marker}${text}`)
         firstLine = false
       } else {
-        parts.push(`${pad}  ${text}`)
+        parts.push(`${childPad}${text}`)
       }
     } else if (
       child.type.name === 'taskList' ||
@@ -668,10 +746,9 @@ function serializeListItem(item, indent, marker) {
         parts.push(`${pad}${marker}`.trimEnd())
         firstLine = false
       }
-      parts.push(serializeBlock(child, indent + 1))
+      parts.push(serializeBlock(child, childPad))
     } else {
-      const blockText = serializeBlock(child, indent + 1)
-      const childPad = `${pad}${' '.repeat(marker.length)}`
+      const blockText = serializeBlock(child, childPad)
       const indentLines = (text, prefix) =>
         text
           .split('\n')
@@ -690,14 +767,14 @@ function serializeListItem(item, indent, marker) {
         child.type.name === 'blockquote' ||
         child.type.name === 'codeBlock'
       ) {
-        // 列表项内的书签卡片、引用块、代码块与上方内容隔一个空行，
+        // 列表项内的书签卡片、引用块、代码块与上方内容隔一个空行并按 childPad 缩进，
         // 保证 Obsidian 实时预览下块级边界清晰不粘连、重解析更稳定
         if (parts.length > 0 && parts[parts.length - 1] !== '') {
           parts.push('')
         }
-        parts.push(indentLines(blockText, `${pad}  `))
+        parts.push(indentLines(blockText, childPad))
       } else {
-        parts.push(indentLines(blockText, `${pad}  `))
+        parts.push(indentLines(blockText, childPad))
       }
     }
   })

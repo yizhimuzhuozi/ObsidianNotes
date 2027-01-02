@@ -791,13 +791,14 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
    任务列表圆形多状态复选框（待办 / 进行中 / 紧急重要 / 已完成 / 已取消）
    ================================ */
 .ProseMirror ul[data-type="taskList"] {
+  display: flow-root;
   list-style: none;
   padding: 0;
-  margin: 10px 0 14px 0;
+  margin: 10px 0 8px 0;
 }
 
 .ProseMirror ul[data-type="taskList"] ul[data-type="taskList"] {
-  margin: 8px 0 2px 0;
+  margin: 8px 0 0 0;
   padding-left: 0;
 }
 
@@ -806,8 +807,12 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
   flex-direction: row;
   align-items: flex-start;
   gap: calc(9px * var(--font-scale));
-  margin: 13px 0;
+  margin: 13px 0 0 0;
   list-style: none;
+}
+
+.ProseMirror ul[data-type="taskList"] > li:first-child {
+  margin-top: 0;
 }
 
 .ProseMirror ul[data-type="taskList"] > li > label {
@@ -1007,10 +1012,6 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
   margin-bottom: 2px;
 }
 
-.ProseMirror ul[data-type="taskList"] {
-  display: flow-root;
-}
-
 .ProseMirror ul:not([data-type="taskList"]) > li::before {
   content: "";
   position: absolute;
@@ -1028,8 +1029,15 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
 }
 
 .ProseMirror ol {
-  padding-left: 22px;
+  display: flow-root;
+  padding-left: 24px;
   margin: 6px 0 8px 0;
+}
+
+.ProseMirror ol ol,
+.ProseMirror ul ol {
+  padding-left: 22px;
+  margin: 2px 0 0 0;
 }
 
 .ProseMirror ol > li::marker {
@@ -1041,7 +1049,7 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
 }
 
 /* ================================
-   Notion 风格折叠列表：默认小圆点，悬停切为折叠三角 ▾，折叠态常驻 ▸
+   Notion 风格折叠列表：默认小圆点/序号，悬停切为折叠三角 ▾，折叠态常驻 ▸
    ================================ */
 .ProseMirror li.has-foldable-children {
   position: relative;
@@ -1065,6 +1073,17 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
   opacity: 0;
   z-index: 2;
   transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 有序列表的 ::marker 位于 li 内容盒左侧，折叠按钮需左移至 marker 槽位，避免遮挡正文 */
+.ProseMirror ol > li.has-foldable-children > .list-fold-btn {
+  left: -23px;
+}
+
+.ProseMirror ol > li.has-foldable-children:hover::marker,
+.ProseMirror ol > li.has-foldable-children.is-folded::marker,
+.ProseMirror ol > li.has-foldable-children.is-collapsing::marker {
+  color: transparent;
 }
 
 .ProseMirror ul:not([data-type="taskList"]) > li.has-foldable-children::before {
@@ -1306,51 +1325,60 @@ body.hide-completed-tasks .ProseMirror ul[data-type="taskList"] > li[data-status
 }
 
 /* ================================
-   Raycast 同款图片展示：居中 + 双击快速查看提示 + 左右拖拽缩放手柄
+   Raycast / Notion 风格图片展示：自适应缩放 + 布局对齐 + 左右拖拽缩放手柄
    ================================ */
 .raycast-image-wrapper {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin: 12px 0 14px 0;
+  margin: 6px 0 8px 0;
   user-select: none;
 }
 
-.raycast-image-hint {
-  margin-bottom: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.72);
-  border: 0.75px solid rgba(0, 0, 0, 0.08);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-  opacity: 0;
-  transform: translateY(3px);
-  pointer-events: none;
-  transition: opacity 150ms ease, transform 150ms ease;
+.raycast-image-wrapper[data-align="left"] {
+  align-items: flex-start;
 }
 
-@media (prefers-color-scheme: dark) {
-  .raycast-image-hint {
-    background: rgba(45, 45, 50, 0.82);
-    border-color: rgba(255, 255, 255, 0.12);
-  }
+.raycast-image-wrapper[data-align="center"] {
+  align-items: center;
 }
 
-.raycast-image-wrapper:hover .raycast-image-hint,
-.raycast-image-wrapper.is-selected .raycast-image-hint {
-  opacity: 1;
-  transform: translateY(0);
+.raycast-image-wrapper[data-align="right"] {
+  align-items: flex-end;
+}
+
+.raycast-image-wrapper[data-align="full"] {
+  align-items: stretch;
+}
+
+.raycast-image-wrapper[data-align="full"] .raycast-image-box {
+  width: 100%;
+}
+
+/* 列表项（任务列表 / 无序列表 / 有序列表）内子级图片：默认左对齐于列表文字，间距更紧凑 */
+.ProseMirror li .raycast-image-wrapper {
+  align-items: flex-start;
+  margin: 4px 0 6px 0;
+}
+
+.ProseMirror li .raycast-image-wrapper[data-align="center"] {
+  align-items: center;
+}
+
+.ProseMirror li .raycast-image-wrapper[data-align="right"] {
+  align-items: flex-end;
+}
+
+.ProseMirror li .raycast-image-wrapper[data-align="full"] {
+  align-items: stretch;
 }
 
 .raycast-image-box {
   position: relative;
   display: inline-block;
   max-width: 100%;
-  width: 72%;
+  width: 100%;
   border-radius: 10px;
   overflow: hidden;
   transition: box-shadow 140ms ease;

@@ -522,6 +522,10 @@ final class ObsidianNoteWindow: NSWindow {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let keyCode = Int(event.keyCode)
 
+            if flags == .command && keyCode == kVK_ANSI_W {
+                performClose(nil)
+                return true
+            }
             if flags == .command && keyCode == kVK_ANSI_F {
                 if shortcutHandler?(.find) == true { return true }
             }
