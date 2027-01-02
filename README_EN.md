@@ -8,10 +8,10 @@
 
 <p><b>A floating local Markdown notebook &amp; to-do window for macOS that reads and writes your Obsidian <code>.md</code> files directly.</b></p>
 
-<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.5-6E56CF?style=flat" alt="v0.8.5" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
+<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.8-6E56CF?style=flat" alt="v0.8.8" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
 
 <p>
-  <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-download-en-dark.svg" /><img src="assets/btn-download-en-light.svg" alt="Download macOS v0.8.5 Universal" height="42" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-releases-en-dark.svg" /><img src="assets/btn-releases-en-light.svg" alt="All Releases" height="42" /></picture></a>
+  <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-download-en-dark.svg" /><img src="assets/btn-download-en-light.svg" alt="Download macOS v0.8.8 Universal" height="42" /></picture></a>&nbsp;&nbsp;<a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/btn-releases-en-dark.svg" /><img src="assets/btn-releases-en-light.svg" alt="All Releases" height="42" /></picture></a>
 </p>
 
 <br />
@@ -111,7 +111,7 @@ WYSIWYG editing directly on top of your local `.md` files—no proprietary datab
 | **Language** | Follows system language (**English / 简体中文**), switchable live via `⌘K` or menu bar |
 
 ### Download Prebuilt App (Recommended)
-1. Download `ObsidianNotes-v0.8.5-macOS-Universal.dmg` from [Releases](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) and open it.
+1. Download `ObsidianNotes-v0.8.8-macOS-Universal.dmg` from [Releases](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) and open it.
 2. Drag `ObsidianNotes.app` into `Applications`.
 3. If macOS blocks first launch, run `xattr -cr /Applications/ObsidianNotes.app` in Terminal.
 4. Complete the 3-step onboarding flow to choose your Obsidian folder and pin your notes.
@@ -162,20 +162,19 @@ cd ObsidianNotes
 
 ---
 
-## What's New in v0.8.5
+## What's New in v0.8.8
 
 > Full release history: [CHANGELOG.md](./CHANGELOG.md)
 
 ### New Features
-- **5-State Circular Task Checkboxes**: Native Obsidian syntax support for todo `[ ]`, in-progress `[/]`, important `[!]`, done `[x]`, and canceled `[-]`.
-- **Liquid Glass Due-Date Picker & Active Reminders**: Pick dates and exact times from `/` or any trailing calendar icon; color-coded urgency icons and top-right native Liquid Glass reminders when due.
-- **`⌘F` Liquid Glass Find & Replace + `⌘P` Full-Text Search**: In-note floating find/replace bar with live counters and dual highlights, plus full-text body search with snippet highlights in `⌘P`.
-- **Daily Line-Change Drilldown in Calendar**: Expand per-note daily additions and edits inside the calendar and jump directly to the edited line.
-- **Foldable Lists + Smooth Window Resizing & `Auto-size` Pill**: Persistent Notion-style foldable indented lists with smooth animations, 4-edge/4-corner window resizing, and a bottom hover `Auto-size` pill.
+- **Liquid Glass Image Alignment Popover**: Hover any image to switch between Left / Center / Right / Full alignment; removed the legacy Quick Look hint pill.
+- **Responsive Percentage Image Resize**: Dragging resize handles saves container-relative percentages that adapt smoothly to window resizing, with lossless Markdown round-tripping.
+- **List-Nested Images**: Insert, drag-and-drop nest, and `Tab` / `Shift-Tab` indent or outdent images inside task, bullet, and ordered list items.
 
 ### Bug Fixes & Improvements
-- Rebuilt floating glass card shadows with outer-only dual-layer compositing to preserve crystal-clear Liquid Glass translucency.
-- Improved user scroll-intent protection and smart Markdown paste detection.
+- **Persistent Fold State**: Added `NoteFoldStateStore` backed by `UserDefaults` so page-title, H1–H3 heading, and list fold states survive app and Mac restarts.
+- **Ordered List Layout & CommonMark Indentation**: Fixed child block indentation to match `marker.length`, refined nested list spacing, and aligned ordered list fold triangles with `::marker`.
+- **Reliable `⌘W` Hide Shortcut**: Handled `⌘W` via `performClose` inside the borderless floating window.
 
 ---
 

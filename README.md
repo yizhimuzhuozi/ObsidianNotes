@@ -8,7 +8,7 @@
 
 <p><b>给 Mac 用的本地悬浮笔记本与待办工具，直接读写你的 Obsidian <code>.md</code> 文件。</b></p>
 
-<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.5-6E56CF?style=flat" alt="v0.8.5" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
+<p><img src="https://img.shields.io/badge/macOS-14%2B-18181B?style=flat&logo=apple&logoColor=white" alt="macOS 14+" /> <img src="https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-3F3F46?style=flat" alt="Apple Silicon & Intel" /> <img src="https://img.shields.io/badge/Version-v0.8.8-6E56CF?style=flat" alt="v0.8.8" /> <img src="https://img.shields.io/badge/License-MIT-52525B?style=flat" alt="MIT" /></p>
 
 <p align="center">
   <a href="https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest"><img src="assets/download-banner-zh.png" alt="下载 macOS 版 Obsidian Notes Universal" width="420" /></a>
@@ -111,7 +111,7 @@
 | **界面语言** | 自动跟随系统切换 **简体中文 / English**，也可在 `⌘K` 或菜单栏右键随时切换 |
 
 ### 直接安装（推荐）
-1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.8.5-macOS-Universal.dmg` 并双击打开。
+1. 前往 [Releases 页面](https://github.com/yizhimuzhuozi/ObsidianNotes/releases/latest) 下载 `ObsidianNotes-v0.8.8-macOS-Universal.dmg` 并双击打开。
 2. 在弹出的安装窗口中，把左侧的 `ObsidianNotes.app` 拖进右侧的「应用程序（Applications）」文件夹。
 3. 首次打开若提示无法验证开发者，在终端运行一次 `xattr -cr /Applications/ObsidianNotes.app`。
 4. 启动后跟着 **3 步首次引导** 选好你的 Obsidian 文件夹、钉上常用笔记就能直接用（以后随时可在 `⌘K` 或菜单栏右键重新打开引导）。
@@ -164,20 +164,19 @@ cd ObsidianNotes
 
 ---
 
-## 更新日志（v0.8.5）
+## 更新日志（v0.8.8）
 
 > 完整历史记录见 [CHANGELOG.md](./CHANGELOG.md)
 
 ### 新增功能
-- **多状态圆形任务复选框**：原生支持 `[ ]` 未完成、`[/]` 进行中、`[!]` 重要、`[x]` 已完成、`[-]` 已取消 5 种 Obsidian 标准任务状态。
-- **定时任务日期/时间选择弹窗 & 到点主动提醒**：支持 `/` 菜单或点击行尾日历图标呼出原生 Liquid Glass 日期时间浮层；行尾日历图标按紧迫度变色，到点自动在屏幕右上角弹出提醒卡片。
-- **`⌘F` 页内液态玻璃查找替换栏 & `⌘P` 正文全文搜索**：页内支持实时计数、双色高亮与替换；`⌘P` 支持跨笔记正文关键词检索与上下文片段高亮。
-- **顶部日历逐行改动展开**：日历中可展开每篇笔记当天的逐行新增与修改条目，点击精准跳转原行。
-- **Notion 风格折叠列表 + 窗口四边缩放 & 底部 `Auto-size` 胶囊**：缩进列表支持折叠动画与本地状态记忆；无边框浮窗支持四边/四角缩放与底边外悬 `Auto-size` 一键自适应文档高度。
+- **图片悬停对齐浮条（Liquid Glass）**：支持一键切换左对齐 / 居中 / 右对齐 / 铺满，移除旧版「双击以快速查看」提示气泡。
+- **图片自适应百分比缩放**：拖拽手柄改为按容器百分比缩放并自适应窗口大小，Markdown 完整往返保存对齐与宽度。
+- **列表项内嵌图片**：支持在任务/无序/有序列表项内插入、拖拽嵌套图片，及 `Tab` / `Shift-Tab` 缩进与移出。
 
 ### Bug 修复与优化
-- 重构液态玻璃悬浮卡片纯外扩散双层投影，彻底避免内部灰暗污染玻璃通透感。
-- 优化编辑器滚动意图保护与 Markdown 智能粘贴识别，提升日常编辑稳定性。
+- **折叠状态原生持久化**：新增 `NoteFoldStateStore` 持久化页面大标题、H1–H3 标题与列表折叠态到 `UserDefaults`，修复重启后丢失问题。
+- **有序列表排版与 CommonMark 缩进修复**：规范有序列表子块缩进，优化嵌套间距与折叠三角按钮对齐。
+- **补全 `⌘W` 隐藏浮窗快捷键**。
 
 ---
 
